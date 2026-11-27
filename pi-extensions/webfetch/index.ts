@@ -7,12 +7,13 @@
  * are pinned so the address that passed the check is the address actually
  * dialed.
  */
+import { Worker } from "node:worker_threads";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { cacheKey, createFailureCache, createPageCache, rawCacheKey } from "./cache.ts";
-import { FetchFailure } from "./errors.ts";
+import { FetchFailure, type FetchFailureDetails } from "./errors.ts";
 import { extract, siteHint, type Extracted } from "./extract.ts";
 import {
   chunkText,
@@ -113,6 +114,116 @@ const NEGATIVE_CACHE_KINDS = new Set([
   "redirect",
 ]);
 
+interface ExtractWorkerMessage {
+  id: number;
+  ok: boolean;
+  result?: Extracted;
+  kind?: string;
+  message?: string;
+  details?: FetchFailureDetails;
+}
+
+interface PendingExtraction {
+  resolve: (result: Extracted) => void;
+  reject: (error: Error) => void;
+  signal: AbortSignal;
+  onAbort: () => void;
+}
+
+let extractionWorker: Worker | undefined;
+let extractionRequestId = 0;
+const pendingExtractions = new Map<number, PendingExtraction>();
+
+/** Stop the shared worker and settle everything still waiting on it. */
+function stopExtractionWorker(error?: Error): void {
+  const worker = extractionWorker;
+  extractionWorker = undefined;
+  if (worker) void worker.terminate().catch(() => {});
+  const pending = [...pendingExtractions.entries()];
+  pendingExtractions.clear();
+  for (const [, request] of pending) {
+    request.signal.removeEventListener("abort", request.onAbort);
+    request.reject(error ?? new FetchFailure("aborted", "Fetch cancelled."));
+  }
+}
+
+function ensureExtractionWorker(): Worker {
+  if (extractionWorker) return extractionWorker;
+  const worker = new Worker(new URL("./extract-worker.ts", import.meta.url), { execArgv: [] });
+  worker.on("message", (message: ExtractWorkerMessage) => {
+    const request = pendingExtractions.get(message.id);
+    if (!request) return;
+    pendingExtractions.delete(message.id);
+    request.signal.removeEventListener("abort", request.onAbort);
+    if (pendingExtractions.size === 0) worker.unref();
+    if (message.ok && message.result) request.resolve(message.result);
+    else {
+      request.reject(
+        new FetchFailure(
+          message.kind ?? "network",
+          message.message ?? "Extraction failed.",
+          message.details,
+        ),
+      );
+    }
+  });
+  worker.on("error", (error) => {
+    if (extractionWorker === worker) {
+      stopExtractionWorker(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+  worker.on("exit", (code) => {
+    if (extractionWorker === worker) {
+      stopExtractionWorker(
+        new FetchFailure("network", `Extraction worker exited before returning a result (code ${code}).`),
+      );
+    }
+  });
+  extractionWorker = worker;
+  // An idle worker must not keep pi alive; a pending extraction refs it again.
+  // Keep this after the listeners: adding them refs the worker again.
+  worker.unref();
+  return worker;
+}
+
+/** Run markdown/text extraction off the main thread; the cache signal kills it when every waiter is gone. */
+function extractInWorker(
+  html: string,
+  pageUrl: string,
+  format: FetchFormat,
+  selector: string | undefined,
+  signal: AbortSignal,
+): Promise<Extracted> {
+  if (signal.aborted) return Promise.reject(new FetchFailure("aborted", "Fetch cancelled."));
+  const worker = ensureExtractionWorker();
+  const id = ++extractionRequestId;
+
+  return new Promise<Extracted>((resolve, reject) => {
+    const onAbort = (): void => {
+      const request = pendingExtractions.get(id);
+      if (!request) return;
+      pendingExtractions.delete(id);
+      signal.removeEventListener("abort", onAbort);
+      request.reject(new FetchFailure("aborted", "Fetch cancelled."));
+      // No other request needs the worker; do not leave a long extraction running.
+      if (pendingExtractions.size === 0) stopExtractionWorker();
+    };
+
+    pendingExtractions.set(id, { resolve, reject, signal, onAbort });
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      worker.ref();
+      worker.postMessage({ id, html, pageUrl, format, selector });
+    } catch (error) {
+      pendingExtractions.delete(id);
+      signal.removeEventListener("abort", onAbort);
+      const failure = error instanceof Error ? error : new Error(String(error));
+      stopExtractionWorker(failure);
+      reject(failure);
+    }
+  });
+}
+
 function userAgentOverride(): string | undefined {
   const value = process.env.PI_WEBFETCH_USER_AGENT?.trim();
   if (!value || /[\r\n]/.test(value)) return undefined;
@@ -169,6 +280,24 @@ function cachedFailure(failure: FetchFailure): FetchFailure {
       incomplete: failure.incomplete,
     },
   );
+}
+
+/** Does a decoded body look like binary rather than mislabelled text? */
+function looksBinary(text: string): boolean {
+  if (text.includes("\u0000")) return true;
+  const sample = text.slice(0, 4_096);
+  let suspicious = 0;
+  for (const char of sample) {
+    const code = char.codePointAt(0)!;
+    if (
+      code === 0xfffd ||
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      (code >= 0x7f && code < 0xa0)
+    ) {
+      suspicious++;
+    }
+  }
+  return sample.length > 0 && suspicious / sample.length > 0.05;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +393,15 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
       key,
       async (sharedSignal) => {
         try {
+          // Warm the extraction worker while the network request runs so its
+          // module load is not charged to the first page's extraction budget.
+          if (options.format !== "html") {
+            try {
+              ensureExtractionWorker();
+            } catch {
+              // A broken worker shows up as an extraction failure below.
+            }
+          }
           const raw = await loadRaw(url, options, sharedSignal);
           const mime = (raw.contentType.split(";")[0] ?? "").trim().toLowerCase();
 
@@ -288,12 +426,47 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
           }
 
           const { text: body, charset } = decode(raw.bytes, raw.contentType);
+
+          // Octet-stream is often a mislabelled text page, but a real binary
+          // body must not be returned as text full of NULs/replacement chars.
+          if ((!mime || mime === "application/octet-stream") && looksBinary(body)) {
+            throw new FetchFailure(
+              "content-type",
+              `Binary content is unsupported${mime ? ` (${mime})` : ""}. webfetch reads HTML, text, and JSON only.`,
+              {
+                status: raw.status,
+                requestedUrl: url,
+                finalUrl: raw.finalUrl,
+                incomplete: raw.incomplete,
+                code: raw.code,
+              },
+            );
+          }
+
           const html = isHtml(raw.contentType, body);
 
           let extracted: Extracted;
           try {
             if (html) {
-              extracted = await extract(body, raw.finalUrl, options.format, options.selector);
+              if (options.format === "html") {
+                extracted = await extract(body, raw.finalUrl, options.format, options.selector);
+              } else {
+                const remaining = options.timeoutMs - (Date.now() - started);
+                if (remaining <= 0) {
+                  throw new FetchFailure(
+                    "timeout",
+                    `Timed out after ${options.timeoutMs} ms extracting ${redactUrl(raw.finalUrl)}.`,
+                    { requestedUrl: url, finalUrl: raw.finalUrl },
+                  );
+                }
+                extracted = await extractInWorker(
+                  body,
+                  raw.finalUrl,
+                  options.format,
+                  options.selector,
+                  sharedSignal,
+                );
+              }
             } else {
               const text = normalizeCharacters(tidy(body));
               if (text.trim().length === 0) {
@@ -352,12 +525,12 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
     return { ...page, cached };
   } catch (error) {
     let failure: FetchFailure;
-    if (error instanceof FetchFailure) {
-      failure = error;
-    } else if (timeout.aborted) {
+    if (timeout.aborted) {
       failure = new FetchFailure("timeout", `Timed out after ${options.timeoutMs} ms fetching ${redactUrl(url)}.`, {
         requestedUrl: url,
       });
+    } else if (error instanceof FetchFailure) {
+      failure = error;
     } else if (options.signal?.aborted) {
       failure = new FetchFailure("aborted", "Fetch cancelled.", { requestedUrl: url });
     } else {
@@ -656,7 +829,15 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
           }; the text may be incomplete]`,
         );
       }
-      const notesPrefix = offset === 0 && notes.length > 0 ? `${notes.join("\n")}\n\n` : "";
+      // Metadata may use at most 40% of a call, so a long title or note cannot
+      // push the body and continuation marker over maxChars.
+      const prefixBudget = offset === 0 ? Math.floor(maxChars * 0.4) : 0;
+      const titleBudget = notes.length > 0 ? Math.floor(prefixBudget / 2) : prefixBudget;
+      const notesBudget = prefixBudget - titleBudget;
+      const cappedTitle =
+        page.title && titleBudget > 0 ? shorten(page.title, Math.max(1, titleBudget - 4)) : page.title;
+      const cappedNotes = notes.length > 0 && notesBudget > 0 ? shorten(notes.join("\n"), notesBudget) : "";
+      const notesPrefix = offset === 0 && cappedNotes ? `${cappedNotes}\n\n` : "";
 
       const total = page.text.length;
       // Reserve room for the continuation marker so maxChars is a real bound.
@@ -666,7 +847,7 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
       for (let pass = 0; pass < 6; pass++) {
         chunk = chunkText(page.text, offset, Math.max(100, budget));
         let payload = chunk.text;
-        if (offset === 0) payload = withTitle(payload, page.title, format);
+        if (offset === 0) payload = withTitle(payload, cappedTitle, format);
         const marker =
           chunk.nextOffset !== undefined ? continuationMarker(chunk, total, format, pageId) : "";
         body = `${notesPrefix}${payload}${marker}`;

@@ -1,9 +1,5 @@
 import type { FetchFormat } from "./lib.ts";
 
-export interface CacheablePage {
-  text: string;
-}
-
 export interface PageCacheOptions<T> {
   ttlMs: number;
   maxEntries: number;
@@ -177,8 +173,6 @@ export function createPageCache<T>(options: PageCacheOptions<T>) {
   };
 }
 
-export type PageCache<T extends CacheablePage> = ReturnType<typeof createPageCache<T>>;
-
 /** Include every input that changes the page result, including private-network policy. */
 export function cacheKey(url: string, format: FetchFormat, selector: string | undefined, allowPrivate: boolean): string {
   return `${allowPrivate ? "1" : "0"}\u0000${format}\u0000${selector ?? ""}\u0000${url}`;
@@ -237,5 +231,3 @@ export function createFailureCache<T extends Error>(options: FailureCacheOptions
     },
   };
 }
-
-export type FailureCache<T extends Error> = ReturnType<typeof createFailureCache<T>>;

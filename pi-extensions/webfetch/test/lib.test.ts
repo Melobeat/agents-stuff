@@ -264,6 +264,25 @@ test("stripMarkupLeaks removes raw tags but preserves fenced code", () => {
   assert.match(cleaned, /```html\n<div class="keep">code<\/div>\n```/);
 });
 
+test("stripMarkupLeaks keeps text after a self-closing or unmatched embedded tag", () => {
+  const selfClosing = stripMarkupLeaks("Before\n<svg/>\nAfter");
+  assert.match(selfClosing, /Before/);
+  assert.match(selfClosing, /After/);
+  assert.doesNotMatch(selfClosing, /<svg/);
+
+  const unmatched = stripMarkupLeaks("Before\n<iframe>\nMiddle\nAfter");
+  assert.match(unmatched, /Before/);
+  assert.match(unmatched, /Middle/);
+  assert.match(unmatched, /After/);
+  assert.doesNotMatch(unmatched, /<iframe/);
+
+  const withText = stripMarkupLeaks("Before\n<iframe />after tag\nAfter");
+  assert.match(withText, /Before/);
+  assert.match(withText, /after tag/);
+  assert.match(withText, /After/);
+  assert.doesNotMatch(withText, /<iframe/);
+});
+
 test("stripBoilerplate drops consent and newsletter chrome, not prose", () => {
   const text = [
     "# Real Article",

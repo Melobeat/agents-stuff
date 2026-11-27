@@ -142,8 +142,6 @@ export interface RunSummary {
 	stalled?: boolean;
 	/** Pending question text while status is waiting. */
 	question?: string;
-	/** Agents this run may spawn, if nesting is enabled. */
-	spawnAgents: string[];
 }
 
 export interface Run {
@@ -173,6 +171,8 @@ export interface Run {
 	waiters: Array<() => void>;
 	startWaiter?: (started: boolean) => void;
 	slotHeld: boolean;
+	/** Ancestor run whose concurrency slot this foreground run is borrowing. */
+	slotBorrowedFrom?: string;
 	pendingSteers: string[];
 	/** Nesting depth; root tasks are depth 1. */
 	depth: number;
@@ -195,8 +195,12 @@ export interface Run {
 	session?: AgentSession;
 	unsubscribe?: () => void;
 	resumePromise?: Promise<void>;
+	/** Report from before a resume, restored if the resume fails. */
+	resumePreviousOutput?: string;
 	/** Set when a TUI resume should report completion like a background run. */
 	notifyOnComplete?: boolean;
+	/** Set when a send-initiated resume must not notify the parent again. */
+	suppressCompletion?: boolean;
 }
 
 export type DisplayItem =
@@ -204,7 +208,6 @@ export type DisplayItem =
 	| { type: "toolCall"; name: string; args: Record<string, unknown> };
 
 export interface SubagentDetails {
-	mode: "foreground" | "background" | "mixed" | "error";
 	runs: RunSummary[];
 	isError: boolean;
 }

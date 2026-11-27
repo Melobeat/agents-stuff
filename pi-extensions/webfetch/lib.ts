@@ -209,11 +209,43 @@ export function isTexty(contentType: string): boolean {
 // Text cleanup
 // ---------------------------------------------------------------------------
 
-function fenceMarker(line: string): { char: string; length: number } | null {
+interface Fence {
+  char: string;
+  length: number;
+}
+
+type FenceLineState = "outside" | "opening" | "inside";
+
+function fenceMarker(line: string): Fence | null {
   const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
   if (!match) return null;
   const marker = match[1]!;
   return { char: marker[0]!, length: marker.length };
+}
+
+function closesFence(line: string, fence: Fence): boolean {
+  const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  return Boolean(closing && closing[1]![0] === fence.char && closing[1]!.length >= fence.length);
+}
+
+/** One fence scanner for every caller that must leave code blocks alone. */
+function* scanFenceLines(lines: string[]): Generator<{ line: string; index: number; state: FenceLineState }> {
+  let fence: Fence | null = null;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (fence) {
+      yield { line, index, state: "inside" };
+      if (closesFence(line, fence)) fence = null;
+      continue;
+    }
+    const opening = fenceMarker(line);
+    if (opening) {
+      fence = opening;
+      yield { line, index, state: "opening" };
+      continue;
+    }
+    yield { line, index, state: "outside" };
+  }
 }
 
 /**
@@ -222,22 +254,11 @@ function fenceMarker(line: string): { char: string; length: number } | null {
  * fenced code blocks are preserved.
  */
 export function tidy(text: string): string {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
-  let fence: { char: string; length: number } | null = null;
 
-  for (const raw of lines) {
-    if (fence) {
-      out.push(raw);
-      const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(raw);
-      if (closing && closing[1]![0] === fence.char && closing[1]!.length >= fence.length) fence = null;
-      continue;
-    }
-
-    const opening = fenceMarker(raw);
-    if (opening) {
-      fence = opening;
-      out.push(raw.replace(/[ \t]+$/, ""));
+  for (const { line: raw, state } of scanFenceLines(text.replace(/\r\n?/g, "\n").split("\n"))) {
+    if (state !== "outside") {
+      out.push(state === "opening" ? raw.replace(/[ \t]+$/, "") : raw);
       continue;
     }
 
@@ -261,20 +282,10 @@ export function normalizeCharacters(text: string): string {
 
 /** Run a line transform outside fenced code blocks; null drops the line. */
 function mapOutsideFences(text: string, transform: (line: string) => string | null): string {
-  const lines = text.split("\n");
   const out: string[] = [];
-  let fence: { char: string; length: number } | null = null;
 
-  for (const line of lines) {
-    if (fence) {
-      out.push(line);
-      const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
-      if (closing && closing[1]![0] === fence.char && closing[1]!.length >= fence.length) fence = null;
-      continue;
-    }
-    const opening = fenceMarker(line);
-    if (opening) {
-      fence = opening;
+  for (const { line, state } of scanFenceLines(text.split("\n"))) {
+    if (state !== "outside") {
       out.push(line);
       continue;
     }
@@ -288,7 +299,8 @@ function mapOutsideFences(text: string, transform: (line: string) => string | nu
 const EMBEDDED_MARKUP = /<(script|style|svg|iframe|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 // A multi-line embedded block is only recognized at the start of a line, so
 // inline code such as `<script>` in prose does not swallow the rest of the page.
-const EMBEDDED_OPEN = /^\s*<(script|style|svg|iframe|template|noscript)\b/i;
+const EMBEDDED_TAG = /^\s*<(script|style|svg|iframe|template|noscript)\b[^>]*>/i;
+const EMBEDDED_TAG_ANY = /<\/?(?:script|style|svg|iframe|template|noscript)\b[^>]*>/gi;
 const LEAKED_TAG =
   /<\/?(?:address|article|aside|b|blockquote|br|dd|details|dialog|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|i|img|li|main|nav|ol|p|picture|section|small|source|span|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>/gi;
 
@@ -305,21 +317,12 @@ function cleanMarkupLine(line: string): string {
  * never touch fenced code.
  */
 export function stripMarkupLeaks(text: string): string {
+  const lines = text.split("\n");
   const out: string[] = [];
-  let fence: { char: string; length: number } | null = null;
   let embedded: string | null = null;
 
-  for (const line of text.split("\n")) {
-    if (fence) {
-      out.push(line);
-      const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
-      if (closing && closing[1]![0] === fence.char && closing[1]!.length >= fence.length) fence = null;
-      continue;
-    }
-
-    const opening = fenceMarker(line);
-    if (opening) {
-      fence = opening;
+  for (const { line, index, state } of scanFenceLines(lines)) {
+    if (state !== "outside") {
       out.push(line);
       continue;
     }
@@ -335,15 +338,27 @@ export function stripMarkupLeaks(text: string): string {
       continue;
     }
 
-    const open = EMBEDDED_OPEN.exec(line);
+    const open = EMBEDDED_TAG.exec(line);
     if (open) {
       const tag = open[1]!.toLowerCase();
-      if (!new RegExp(`</${tag}\\s*>`, "i").test(line)) {
+      const closingTag = new RegExp(`</${tag}\\s*>`, "i");
+      const selfClosing = /\/\s*>$/.test(open[0]);
+      const closesOnLine = closingTag.test(line);
+      const closesLater = !closesOnLine && closingTag.test(lines.slice(index + 1).join("\n"));
+
+      if (!selfClosing && closesLater) {
         // Drop the whole multi-line block, including its text content, but
         // keep any real text that preceded the opening tag.
         const before = line.slice(0, open.index);
         if (before.trim()) out.push(cleanMarkupLine(before));
         embedded = tag;
+        continue;
+      }
+
+      if (selfClosing || !closesOnLine) {
+        // A self-closing or unmatched embedded tag must not swallow the rest
+        // of the page; strip just the tag and keep the line's real text.
+        out.push(cleanMarkupLine(line.replace(EMBEDDED_TAG_ANY, " ")).trim());
         continue;
       }
     }

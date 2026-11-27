@@ -176,12 +176,13 @@ The built-in `worker` template may spawn `scout` and `reviewer`. A custom
 - A child that lists `bash` or `powershell` holds the same writer lock as
   `edit`/`write`, because shell commands can mutate files. Shell-capable
   children run one at a time with other writers.
-- A writer acquires a concurrency slot before the writer lock, so a queued
-  writer no longer blocks every other writer. A nested foreground writer reuses
-  its ancestor's write lock: the ancestor is blocked in the spawn tool, so the
-  descendant cannot deadlock against it. A background writer still waits for
-  the lock, because its parent can finish first. Cancelling a writer that is
-  waiting for the lock releases its slot immediately.
+- A writer takes the writer lock before a concurrency slot, so a writer waiting
+  for the lock does not hold a slot. When no slot is free, a nested foreground
+  run shares its blocked ancestor's concurrency slot: the ancestor is blocked in
+  the spawn tool, so the descendant cannot deadlock against it. A background
+  nested run never borrows a slot, and a background writer still waits for the
+  lock, because its parent can finish first. Cancelling a writer that is waiting
+  for the lock removes it from the queue.
 - `fork: true` copies the parent's projected context after compaction and
   context edits, subject to `forkMaxTokens` (default 100k). It drops system
   messages, unpaired tool calls, and orphaned tool results, but keeps the
@@ -209,8 +210,9 @@ The built-in `worker` template may spawn `scout` and `reviewer`. A custom
   `subagent_control wait` do not wake it. Cancelled runs do not notify. A resume
   started from `/subagents` also reports completion.
 - `subagent_control send` on a completed run waits for the resumed run and
-  returns its final status, so failures are not silent. Sends to a running child
-  queue at its next turn boundary.
+  returns its final status, so failures are not silent. That resume does not
+  also send a completion message; a resume started from `/subagents` still does.
+  Sends to a running child queue at its next turn boundary.
 - Child usage is shown in the result details and UI, but it is not added to the
   parent session's token/cost totals.
 

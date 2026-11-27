@@ -13,6 +13,7 @@
 
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { loadConfigWithWarnings } from "./config.ts";
+import { statusIcon } from "./format.ts";
 import { SubagentManager } from "./manager.ts";
 import { SUBAGENT_POLICY, SUBAGENT_SECTION } from "./prompts.ts";
 import { createControlTool, createSubagentTool } from "./tools.ts";
@@ -79,20 +80,7 @@ export default function (pi: ExtensionAPI) {
 
 			const labels = runs.map((run) => {
 				const s = run.summary;
-				const mark =
-					s.status === "completed"
-						? "✓"
-						: s.status === "failed" ||
-								s.status === "aborted" ||
-								s.status === "cancelled" ||
-								s.status === "timeout" ||
-								s.status === "limit"
-							? "✗"
-							: s.status === "waiting"
-								? "?"
-								: s.status === "queued"
-									? "·"
-									: "⏳";
+				const mark = statusIcon(s.status);
 				const nesting = s.depth > 1 ? ` · d${s.depth}${s.parentName ? `/${s.parentName}` : ""}` : "";
 				const stalled = s.stalled ? " · stalled" : "";
 				return `${mark} ${s.name} [${s.id}] ${s.status}${nesting}${stalled} · ${s.background ? "bg" : "fg"} · ${s.access} · ${s.task.replace(/\s+/g, " ").slice(0, 50)}`;

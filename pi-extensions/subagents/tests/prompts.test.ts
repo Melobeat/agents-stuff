@@ -36,7 +36,6 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
 		warnings: [],
 		files: [],
 		depth: 1,
-		spawnAgents: [],
 		...overrides,
 	};
 }

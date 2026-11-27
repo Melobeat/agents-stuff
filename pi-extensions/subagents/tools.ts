@@ -127,7 +127,7 @@ function controlParams(actions: readonly ControlAction[]) {
 function errorResult(message: string): AgentToolResult<SubagentDetails> {
 	return {
 		content: [{ type: "text", text: message }],
-		details: { mode: "error", runs: [], isError: true },
+		details: { runs: [], isError: true },
 		isError: true,
 	};
 }

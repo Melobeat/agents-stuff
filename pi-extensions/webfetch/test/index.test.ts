@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { Value } from "typebox/value";
+import { FetchFailure } from "../errors.ts";
 import { fetchPage, webfetchTool } from "../index.ts";
 
 const ARTICLE = `<!doctype html>
@@ -406,6 +407,92 @@ test("PI_WEBFETCH_USER_AGENT overrides the default user agent", async (t) => {
     allowPrivate: true,
   });
   assert.equal(seen, "custom-agent/1.0");
+});
+
+test("a large page times out during extraction instead of blocking", async (t) => {
+  // Many small elements make the synchronous reader slow on this device: this
+  // fixture is ~750 KB and took ~21 s to extract before the worker/timeout.
+  const row = (index: number) =>
+    `<div class="row"><span class="k">key${index}</span><span class="v">value ${index} with some prose words</span><a href="https://example.com/${index}">link</a></div>`;
+  const html = `<!doctype html><html><head><title>Large extraction fixture</title></head><body><article>${Array.from(
+    { length: 5000 },
+    (_, index) => row(index),
+  ).join("\n")}</article></body></html>`;
+  assert.ok(html.length > 500_000);
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(html);
+  });
+  t.after(() => stopServer(server));
+
+  const started = Date.now();
+  await assert.rejects(
+    fetchPage({
+      url: `http://127.0.0.1:${port}/large`,
+      format: "markdown",
+      timeoutMs: 1000,
+      allowPrivate: true,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "timeout");
+      assert.match(error.message, /timed out|extracting/i);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 5000, "extraction timeout must return promptly");
+});
+
+test("binary octet-stream bodies are rejected instead of returned as text", async (t) => {
+  const png = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01,
+  ]);
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(png.length) });
+    response.end(png);
+  });
+  t.after(() => stopServer(server));
+
+  await assert.rejects(
+    fetchPage({
+      url: `http://127.0.0.1:${port}/image.png`,
+      format: "text",
+      timeoutMs: 5000,
+      allowPrivate: true,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "content-type");
+      assert.match(error.message, /binary/i);
+      return true;
+    },
+  );
+});
+
+test("maxChars caps a long title plus fallback note", async (t) => {
+  const documentTitle = `A deliberately long document title ${"detail ".repeat(25)}`.slice(0, 200);
+  const shownTitle = `A long but valid page title ${"that still consumes room ".repeat(6)}`.slice(0, 150);
+  const extra = Array.from(
+    { length: 30 },
+    (_, index) =>
+      `Paragraph ${index} contains enough prose to make the fallback text comfortably longer than five hundred characters and more than forty words.`,
+  ).join(" ");
+  const html = `<!doctype html><html><head><title>${documentTitle}</title><meta property="og:title" content="${shownTitle}"></head><body><article><p>Short intro.</p></article><textarea>${extra}</textarea></body></html>`;
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(html);
+  });
+  t.after(() => stopServer(server));
+  allowPrivate(t);
+
+  const result = await call({ url: `http://127.0.0.1:${port}/long-title`, maxChars: 500 }, "long-title");
+  assert.equal(result.isError, undefined);
+  assert.equal(result.details?.kind, "page");
+  if (result.details?.kind !== "page") return;
+  assert.equal(result.details.extracted, false);
+  assert.ok(result.details.notes.length > 0);
+  assert.ok(textOf(result).length <= 500, `content length ${textOf(result).length} exceeds maxChars`);
 });
 
 test("429 exposes Retry-After in structured error details", async (t) => {

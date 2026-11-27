@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { formatReadLineRange } from "@earendil-works/pi-coding-agent";
-import type { DisplayItem, UsageStats } from "./types.ts";
+import type { DisplayItem, RunStatus, UsageStats } from "./types.ts";
 
 function sliceHead(text: string, maxUnits: number): string {
 	if (maxUnits <= 0) return "";
@@ -13,9 +13,18 @@ function sliceHead(text: string, maxUnits: number): string {
 }
 
 export function truncateChars(text: string, maxChars: number, label = "Output"): string {
-	if (text.length <= maxChars) return text;
-	const head = sliceHead(text, Math.max(0, maxChars));
-	return `${head}\n\n[${label} truncated: ${text.length - head.length} characters omitted]`;
+	const limit = Math.max(0, maxChars);
+	if (text.length <= limit) return text;
+	const suffixFor = (headLength: number) =>
+		`\n\n[${label} truncated: ${text.length - headLength} characters omitted]`;
+	// The suffix grows with the omitted count, so start from the longest head that
+	// leaves room for the shortest suffix and back off only when it is too long.
+	let headLength = Math.min(text.length - 1, Math.max(0, limit - suffixFor(text.length - 1).length));
+	while (headLength > 0 && headLength + suffixFor(headLength).length > limit) headLength -= 1;
+	const head = sliceHead(text, headLength);
+	const result = `${head}${suffixFor(head.length)}`;
+	if (result.length <= limit) return result;
+	return sliceHead(text, limit);
 }
 
 export function formatTokens(count: number): string {
@@ -47,6 +56,42 @@ export function formatUsageStats(usage: UsageStats, model?: string): string {
 	if (usage.contextTokens) parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
 	if (model) parts.push(model);
 	return parts.join(" ");
+}
+
+export type StatusTone = "success" | "error" | "accent" | "muted" | "warning";
+
+export function statusIcon(
+	status: RunStatus,
+	paint?: (tone: StatusTone, symbol: string) => string,
+): string {
+	let tone: StatusTone;
+	let symbol: string;
+	switch (status) {
+		case "completed":
+			tone = "success";
+			symbol = "✓";
+			break;
+		case "failed":
+		case "aborted":
+		case "cancelled":
+		case "timeout":
+		case "limit":
+			tone = "error";
+			symbol = "✗";
+			break;
+		case "waiting":
+			tone = "accent";
+			symbol = "?";
+			break;
+		case "queued":
+			tone = "muted";
+			symbol = "·";
+			break;
+		default:
+			tone = "warning";
+			symbol = "⏳";
+	}
+	return paint ? paint(tone, symbol) : symbol;
 }
 
 export function getFinalOutput(messages: readonly unknown[] | undefined): string {

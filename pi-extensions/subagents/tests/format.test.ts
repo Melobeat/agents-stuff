@@ -6,6 +6,7 @@ import {
 	formatToolCall,
 	getDisplayItems,
 	getFinalOutput,
+	statusIcon,
 	truncateChars,
 } from "../format.ts";
 
@@ -24,15 +25,35 @@ test("formatDuration uses seconds, minutes, and hours", () => {
 	assert.equal(formatDuration(3_600_000), "1h");
 });
 
-test("truncateChars reports the omitted amount", () => {
+test("truncateChars reports the omitted amount within maxChars", () => {
+	const text = "x".repeat(200);
+	const result = truncateChars(text, 120, "Test");
+	assert.ok(result.length <= 120);
+	const match = result.match(/^x*\n\n\[Test truncated: (\d+) characters omitted\]$/);
+	assert.ok(match);
+	const head = result.slice(0, result.indexOf("\n\n"));
+	assert.equal(Number(match[1]), text.length - head.length);
+});
+
+test("truncateChars returns only the head when no suffix fits", () => {
 	const result = truncateChars("abcdef", 3, "Test");
-	assert.match(result, /^abc/);
-	assert.match(result, /Test truncated: 3 characters omitted/);
+	assert.equal(result, "abc");
 });
 
 test("truncateChars does not split surrogate pairs", () => {
 	const result = truncateChars("a😀b", 2, "Test");
-	assert.equal(result, "a\n\n[Test truncated: 3 characters omitted]");
+	assert.equal(result, "a");
+	assert.ok(result.length <= 2);
+});
+
+test("statusIcon maps statuses and paints the tone", () => {
+	assert.equal(statusIcon("completed"), "✓");
+	assert.equal(statusIcon("failed"), "✗");
+	assert.equal(statusIcon("queued"), "·");
+	assert.equal(
+		statusIcon("running", (tone, symbol) => `${tone}:${symbol}`),
+		"warning:⏳",
+	);
 });
 
 test("getFinalOutput returns the last assistant text", () => {

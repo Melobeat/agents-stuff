@@ -62,8 +62,6 @@ Do not rewrite the plan unless asked. Return the strongest counterargument and a
 	},
 };
 
-export const TEMPLATE_NAMES = Object.keys(TEMPLATES) as TemplateName[];
-
 export const DEFAULT_ROLE = `You are a focused general-purpose subagent. Complete the delegated task, stay within its scope, and return the evidence the parent needs to decide what to do next.`;
 
 export function buildRole(spec: TaskSpec, preset: AgentPreset | undefined): string {

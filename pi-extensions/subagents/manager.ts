@@ -18,6 +18,7 @@ import {
 	formatToolCall,
 	formatUsageStats,
 	oneLine,
+	statusIcon,
 	truncateChars,
 } from "./format.ts";
 import { buildForkMessages } from "./fork.ts";
@@ -132,28 +133,8 @@ function cloneSummary(run: Run): RunSummary {
 		warnings: [...summary.warnings],
 		files: [...summary.files],
 		usage: { ...summary.usage },
-		spawnAgents: [...(summary.spawnAgents ?? [])],
 		output: summary.output ?? runOutput(run),
 	};
-}
-
-function statusIcon(status: RunStatus): string {
-	switch (status) {
-		case "completed":
-			return "✓";
-		case "failed":
-		case "aborted":
-		case "cancelled":
-		case "timeout":
-		case "limit":
-			return "✗";
-		case "waiting":
-			return "?";
-		case "queued":
-			return "·";
-		default:
-			return "⏳";
-	}
 }
 
 function estimateContextTokens(ctx: ExtensionContext): number {
@@ -338,6 +319,7 @@ export class SubagentManager {
 
 		const parentTools = availableTools ?? this.pi.getActiveTools();
 		const runs: Run[] = [];
+		let warned = false;
 		for (const spec of specs) {
 			let run: Run;
 			try {
@@ -345,9 +327,15 @@ export class SubagentManager {
 			} catch (error) {
 				run = this.failedRun(spec, error instanceof Error ? error.message : String(error), parentRun, depth);
 			}
+			if (run.summary.warnings.length > 0) {
+				if (warned) run.summary.warnings = [];
+				else warned = true;
+			}
 			this.runs.set(run.summary.id, run);
 			runs.push(run);
 		}
+		// Failed builds never reach completeRun, so trim retained runs here too.
+		this.retainRuns();
 
 		const update = onUpdate
 			? () => {
@@ -528,7 +516,7 @@ export class SubagentManager {
 	private spawnError(message: string, runs: Run[]): AgentToolResult<SubagentDetails> {
 		return {
 			content: [{ type: "text", text: message }],
-			details: { mode: "error", runs: runs.map(cloneSummary), isError: true },
+			details: { runs: runs.map(cloneSummary), isError: true },
 			isError: true,
 		};
 	}
@@ -590,7 +578,6 @@ export class SubagentManager {
 			parentName: parentRun?.summary.name,
 			model: model ? modelRef(model) : undefined,
 			thinking,
-			spawnAgents: spawnAllowlist,
 		};
 
 		const run: Run = {
@@ -645,7 +632,6 @@ export class SubagentManager {
 			parentName: parentRun?.summary.name,
 			model: spec.model,
 			thinking: spec.thinking,
-			spawnAgents: [],
 		};
 		return {
 			summary,
@@ -687,15 +673,15 @@ export class SubagentManager {
 		let writeAcquired = false;
 		let slotAcquired = false;
 		try {
-			slotAcquired = await this.acquire(run);
-			if (!slotAcquired || run.done || this.disposed) return;
+			writeAcquired = await this.acquireWrite(run);
+			if (!writeAcquired || run.done || this.disposed) return;
 			if (signal?.aborted || run.abortReason) {
 				run.abortReason = "aborted";
 				this.completeRun(run, "aborted", "Parent aborted before the subagent started.");
 				return;
 			}
-			writeAcquired = await this.acquireWrite(run);
-			if (!writeAcquired || run.done || this.disposed) return;
+			slotAcquired = await this.acquire(run);
+			if (!slotAcquired || run.done || this.disposed) return;
 			if (signal?.aborted || run.abortReason) {
 				run.abortReason = "aborted";
 				this.completeRun(run, "aborted", "Parent aborted before the subagent started.");
@@ -744,8 +730,8 @@ export class SubagentManager {
 			}
 		} finally {
 			signal?.removeEventListener("abort", abortHandler);
-			if (writeAcquired) this.releaseWrite(run);
 			if (slotAcquired) this.release(run);
+			if (writeAcquired) this.releaseWrite(run);
 			this.updateWidget();
 		}
 	}
@@ -815,10 +801,10 @@ export class SubagentManager {
 		let writeAcquired = false;
 		let slotAcquired = false;
 		try {
-			slotAcquired = await this.acquire(run);
-			if (!slotAcquired || run.done || this.disposed) return;
 			writeAcquired = await this.acquireWrite(run);
 			if (!writeAcquired || run.done || this.disposed) return;
+			slotAcquired = await this.acquire(run);
+			if (!slotAcquired || run.done || this.disposed) return;
 			run.summary.status = "running";
 			run.summary.startedAt ??= Date.now();
 			run.lastEventAt = Date.now();
@@ -835,8 +821,8 @@ export class SubagentManager {
 			}
 		} finally {
 			this.clearTimer(run);
-			if (writeAcquired) this.releaseWrite(run);
 			if (slotAcquired) this.release(run);
+			if (writeAcquired) this.releaseWrite(run);
 			this.updateWidget();
 		}
 	}
@@ -1154,12 +1140,32 @@ export class SubagentManager {
 		release?.();
 	}
 
+	private slotHeldByAncestor(run: Run): Run | undefined {
+		let parentId = run.summary.parentRunId;
+		while (parentId) {
+			const parent = this.runs.get(parentId);
+			if (!parent) return undefined;
+			if (parent.slotHeld) return parent;
+			parentId = parent.summary.parentRunId;
+		}
+		return undefined;
+	}
+
 	private async acquire(run: Run): Promise<boolean> {
 		if (run.done || run.summary.status === "cancelled") return false;
 		if (this.active.size < this.config.maxConcurrent) {
 			this.active.add(run);
 			run.slotHeld = true;
 			return true;
+		}
+		if (!run.summary.background) {
+			// A foreground parent is blocked in the spawn tool while its child runs,
+			// so the child can use the parent's slot instead of deadlocking the batch.
+			const ancestor = this.slotHeldByAncestor(run);
+			if (ancestor) {
+				run.slotBorrowedFrom = ancestor.summary.id;
+				return true;
+			}
 		}
 		run.summary.status = "queued";
 		this.updateWidget();
@@ -1170,6 +1176,10 @@ export class SubagentManager {
 	}
 
 	private release(run: Run): void {
+		if (run.slotBorrowedFrom) {
+			run.slotBorrowedFrom = undefined;
+			return;
+		}
 		if (!run.slotHeld) return;
 		run.slotHeld = false;
 		this.active.delete(run);
@@ -1205,6 +1215,12 @@ export class SubagentManager {
 		run.summary.stalled = false;
 		run.summary.output = run.summary.output || runOutput(run);
 		if (error) run.summary.error = error;
+		// A failed resume keeps the report from before the resume started. Do this
+		// before queueCompletion so a TUI notification carries the old report too.
+		if (isFailure(run) && run.resumePreviousOutput !== undefined) {
+			run.summary.output = run.resumePreviousOutput;
+		}
+		run.resumePreviousOutput = undefined;
 		this.rejectQuestion(run, new Error(error ?? "Subagent finished."));
 		const writeCancel = run.writeCancel;
 		run.writeCancel = undefined;
@@ -1214,9 +1230,11 @@ export class SubagentManager {
 		for (const waiter of waiters) waiter();
 		const shouldNotify =
 			(run.summary.background || run.notifyOnComplete) &&
+			!run.suppressCompletion &&
 			run.summary.status !== "cancelled" &&
 			!run.collected &&
 			!this.disposed;
+		run.suppressCompletion = false;
 		run.notifyOnComplete = false;
 		if (shouldNotify) this.queueCompletion(run);
 		this.retainRuns();
@@ -1333,8 +1351,11 @@ export class SubagentManager {
 			};
 		}
 
+		const previousOutput = run.summary.output ?? runOutput(run);
 		this.pendingCompletions.delete(run.summary.id);
 		run.notifyOnComplete = options.notifyOnComplete ?? false;
+		run.suppressCompletion = options.notifyOnComplete !== true;
+		run.resumePreviousOutput = previousOutput;
 		const resumePromise = this.resumeRun(run, message);
 		run.resumePromise = resumePromise;
 		try {
@@ -1348,6 +1369,7 @@ export class SubagentManager {
 		}
 
 		if (isFailure(run)) {
+			run.summary.output = previousOutput;
 			return {
 				text: `Resume of ${run.summary.name} [${run.summary.id}] ${run.summary.status}${run.summary.error ? `: ${run.summary.error}` : "."}`,
 				isError: true,
@@ -1525,11 +1547,7 @@ export class SubagentManager {
 	}
 
 	private details(runs: Run[], isError: boolean): SubagentDetails {
-		const foreground = runs.some((run) => !run.summary.background);
-		const background = runs.some((run) => run.summary.background);
-		const mode: SubagentDetails["mode"] =
-			foreground && background ? "mixed" : background ? "background" : foreground ? "foreground" : "error";
-		return { mode, runs: runs.map(cloneSummary), isError };
+		return { runs: runs.map(cloneSummary), isError };
 	}
 
 	private spawnEntry(

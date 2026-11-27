@@ -2,9 +2,9 @@
 
 Pi extension: read a web page as clean markdown.
 
-- **Engine** — `linkedom` + `defuddle` (the extractor behind Obsidian Web Clipper). Extraction runs locally; there is no hosted reader. Defuddle is forced into synchronous mode (`useAsync: false`) with a fail-closed `fetch` override, so its YouTube/Reddit/Bilibili/X/C2 async enrichment is disabled and never makes third-party requests.
+- **Engine** — `linkedom` + `defuddle` (the extractor behind Obsidian Web Clipper). Extraction runs locally; there is no hosted reader. Defuddle is forced into synchronous mode (`useAsync: false`) with a fail-closed `fetch` override, so its YouTube/Reddit/Bilibili/X/C2 async enrichment is disabled and never makes third-party requests. Markdown/text extraction runs in a worker thread and is terminated when the request times out or its last shared waiter goes away; `html` mode stays on the direct path.
 - **Formats** — `markdown` (default), `text`, `html`. HTML pages get reader extraction for markdown/text; text and JSON pass through. `html` returns the raw response body, or only the selected element's HTML when `selector` is supplied. Raw HTML mode builds no DOM without a selector.
-- **Chunking** — `maxChars` (default 30000) is the total returned per call, including title, notes, and the continuation marker. The end of a chunk may be nudged backward to a word boundary or to avoid splitting an emoji/surrogate pair, but the next offset starts exactly there; concatenating chunks reproduces the extracted text without dropping words. Notes and titles are prepended only at `offset=0`; on a continuation call the pre-marker payload is byte-for-byte `page.text.slice(start, end)`. The marker carries `format` and a `textId`, and the optional `textId` parameter rejects a continuation after a format/page change. Raw HTML chunks are opaque character slices and may split a tag; use a `selector` when you need a self-contained fragment.
+- **Chunking** — `maxChars` (default 30000) is the total returned per call, including title, notes, and the continuation marker. Long titles and notes are capped so the total stays within that limit. The end of a chunk may be nudged backward to a word boundary or to avoid splitting an emoji/surrogate pair, but the next offset starts exactly there; concatenating chunks reproduces the extracted text without dropping words. Notes and titles are prepended only at `offset=0`; on a continuation call the pre-marker payload is byte-for-byte `page.text.slice(start, end)`. The marker carries `format` and a `textId`, and the optional `textId` parameter rejects a continuation after a format/page change. Raw HTML chunks are opaque character slices and may split a tag; use a `selector` when you need a self-contained fragment.
 - **Codemode** — `tools.webfetch()` resolves to the structured result: the page body is in `.text`, with `chunkStart`, `chunkEnd`, `textId`, `notes`, and the usual metadata. Error results have no structured content, so a script call rejects with the failure text.
 - **Cache** — two in-memory layers: raw responses (keyed by canonical URL and private-network policy, 12 MB budget) and extracted pages (keyed additionally by format and selector, 15 minutes, 20 entries, 8M-character budget). Both are LRU with in-flight deduplication, and neither stores a partial response. A short 45-second negative cache stops the same failing URL from being re-requested immediately; extraction failures (`blocked`, `empty`) are keyed by format and selector so a failed markdown read does not hide a raw-HTML read. Each caller has its own abortable wait: one caller's timeout or cancellation does not cancel a shared load for the others, and the shared load is aborted when every waiter has gone away.
 
@@ -18,7 +18,7 @@ Pi extension: read a web page as clean markdown.
 | `offset` | `0` | exact start position for chunked reads |
 | `selector` | — | CSS selector when auto-extraction picks the wrong element; also scopes `html` to that element |
 | `textId` | — | optional result identity; rejects a continuation after a format/page change |
-| `timeoutMs` | `20000` | request timeout |
+| `timeoutMs` | `20000` | overall request and extraction timeout; the extraction worker is terminated at the deadline |
 
 ## Network policy
 
@@ -29,12 +29,14 @@ Pi extension: read a web page as clean markdown.
 - Reaching your own dev server: `PI_WEBFETCH_ALLOW_PRIVATE=1 pi`, then fetch `http://localhost:3000` explicitly (bare hosts default to `https://`). This is an environment variable on purpose — a model reading a hostile page cannot turn it on.
 - `PI_WEBFETCH_USER_AGENT` overrides the default `pi-webfetch/0.1` user agent for sites that reject it. It is read per request and cannot be set by a fetched page.
 - Error messages redact URL userinfo and sensitive query values, including tokens, secrets, signatures (`X-Amz-Signature`, `X-Goog-Signature`), credentials, passwords, sessions, API keys, and OAuth codes. Malformed URLs have userinfo and all query values redacted.
-- Only 301/302/303/307/308 redirects are followed, with every hop re-checked. A dropped or truncated body keeps the bytes that arrived and is marked `incomplete`; retryable transport errors and 502/503/504 get one retry (HTTP/1.1 on the retry). `Retry-After` is exposed for 429/503 and 429 is not retried blindly.
+- Only 301/302/303/307/308 redirects are followed, with every hop re-checked. A dropped or truncated body keeps the bytes that arrived and is marked `incomplete`; retryable transport errors and 502/503/504 get one retry (HTTP/1.1 on the retry). `Retry-After` is exposed for 429/503 and 429 is not retried blindly. For a retryable 502/503/504 with a short `Retry-After` (up to 5 seconds), that value becomes the retry delay; a longer value skips the retry and is reported to the caller.
 - Status errors report the requested URL and the final URL after redirects, plus HTTP status, transport code, and `Retry-After` in details.
 
 ## Extraction
 
 - Charset detection order: BOM, HTTP `charset`, `<meta charset>` / `<meta http-equiv>`, then UTF-8. An unsupported charset label falls through to the next candidate.
+- A body served as `application/octet-stream` (or with no usable content type) is still read as text or HTML when it looks textual, but a binary payload is rejected with a `content-type` failure instead of returning NULs or replacement characters.
+- Markdown/text extraction runs in a worker thread and is terminated when `timeoutMs` expires, so a huge page cannot block the process past its request budget.
 - Empty pages, bot/login walls (GitHub shells, Cloudflare checks, reader-proxy blocks), and JavaScript shells are errors rather than successful title-only results. Reddit and `r.jina.ai` get a site-specific hint instead of a mirror-retry suggestion.
 - The reader result must pass a multi-signal gate (word count, extraction ratio, link/image density, explicit selector); a thin result on a large page falls through a ladder of `main`, `article`, `[role=main]`, then the whole body before failing.
 - Markup leaks (raw `<table>`, SVG, script, block tags), cookie/newsletter boilerplate, soft hyphens, and zero-width spaces are removed before the result and its word count are produced.
@@ -46,7 +48,7 @@ Pi extension: read a web page as clean markdown.
 
 ## Not supported
 
-JavaScript-rendered pages (no browser), PDFs and other binary formats, crawling, and search. For search use the Brave MCP server.
+JavaScript-rendered pages (no browser), PDFs and other binary formats (binary `application/octet-stream` payloads are rejected, not decoded as text), crawling, and search. For search use the Brave MCP server.
 
 ## Tests
 

@@ -22,34 +22,16 @@ import {
 	getDisplayItems,
 	getFinalOutput,
 	oneLine,
+	statusIcon,
 	truncateChars,
 } from "./format.ts";
 import type { ControlDetails, QuestionDetails, Run, RunSummary, SubagentDetails } from "./types.ts";
 
 export type ViewerAction = "message" | "cancel" | undefined;
 
-function icon(theme: Theme, status: RunSummary["status"]): string {
-	switch (status) {
-		case "completed":
-			return theme.fg("success", "✓");
-		case "failed":
-		case "aborted":
-		case "cancelled":
-		case "timeout":
-		case "limit":
-			return theme.fg("error", "✗");
-		case "waiting":
-			return theme.fg("accent", "?");
-		case "queued":
-			return theme.fg("muted", "·");
-		default:
-			return theme.fg("warning", "⏳");
-	}
-}
-
 function statusLine(summary: RunSummary, theme: Theme): string {
 	const parts = [
-		`${icon(theme, summary.status)} ${theme.fg("toolTitle", theme.bold(summary.name))}`,
+		`${statusIcon(summary.status, (tone, symbol) => theme.fg(tone, symbol))} ${theme.fg("toolTitle", theme.bold(summary.name))}`,
 		theme.fg("dim", `[${summary.id}]`),
 		theme.fg("muted", summary.status),
 		theme.fg("dim", summary.background ? "background" : "foreground"),
@@ -249,7 +231,7 @@ export function renderControlResult(
 	];
 	for (const summary of details.runs) {
 		lines.push(
-			`${icon(theme, summary.status)} ${theme.fg("toolTitle", summary.name)} ${theme.fg("dim", `[${summary.id}]`)} ${theme.fg("muted", summary.status)}${summary.lastActivity ? theme.fg("dim", ` · ${oneLine(summary.lastActivity, 60)}`) : ""}`,
+			`${statusIcon(summary.status, (tone, symbol) => theme.fg(tone, symbol))} ${theme.fg("toolTitle", summary.name)} ${theme.fg("dim", `[${summary.id}]`)} ${theme.fg("muted", summary.status)}${summary.lastActivity ? theme.fg("dim", ` · ${oneLine(summary.lastActivity, 60)}`) : ""}`,
 		);
 		if (options.expanded) {
 			if (summary.error) lines.push(theme.fg("error", `  Error: ${summary.error}`));
@@ -263,7 +245,7 @@ export function renderCompletion(message: any, options: { expanded: boolean; out
 	const summary = message.details as RunSummary | undefined;
 	const content = typeof message.content === "string" ? message.content : "";
 	const header = summary
-		? `${icon(theme, summary.status)} ${theme.fg("toolTitle", theme.bold(summary.name))} ${theme.fg("dim", `[${summary.id}]`)} ${theme.fg("muted", summary.status)}`
+		? `${statusIcon(summary.status, (tone, symbol) => theme.fg(tone, symbol))} ${theme.fg("toolTitle", theme.bold(summary.name))} ${theme.fg("dim", `[${summary.id}]`)} ${theme.fg("muted", summary.status)}`
 		: theme.fg("accent", "Subagent complete");
 	const pad = options.outputPad ?? 0;
 	if (options.expanded) {

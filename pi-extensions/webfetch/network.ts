@@ -276,6 +276,9 @@ export interface FetchPinnedOptions {
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
+// A retry is only useful within the request budget; a longer server hint is
+// reported to the caller instead of sleeping through it.
+const RETRY_AFTER_MAX_MS = 5_000;
 const RETRYABLE_CODES = new Set([
   "ECONNRESET",
   "ECONNABORTED",
@@ -286,14 +289,20 @@ const RETRYABLE_CODES = new Set([
   "ERR_HTTP2_REFUSED_STREAM",
 ]);
 
-/** Parse a Retry-After header (seconds or HTTP date) into a short value. */
-export function parseRetryAfter(value: string | null): string | undefined {
+/** Parse a Retry-After header (seconds or HTTP date) into milliseconds. */
+function retryAfterMs(value: string | null): number | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return `${trimmed} s`;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
   const date = Date.parse(trimmed);
   if (Number.isNaN(date)) return undefined;
-  return `${Math.max(0, Math.ceil((date - Date.now()) / 1000))} s`;
+  return Math.max(0, date - Date.now());
+}
+
+/** Parse a Retry-After header (seconds or HTTP date) into a short value. */
+export function parseRetryAfter(value: string | null): string | undefined {
+  const ms = retryAfterMs(value);
+  return ms === undefined ? undefined : `${Math.ceil(ms / 1_000)} s`;
 }
 
 function defaultRetryDelay(attempt: number): number {
@@ -413,14 +422,17 @@ export async function fetchPinned(
           continue hop;
         }
 
-        const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+        const retryAfterValue = response.headers.get("retry-after");
+        const retryAfter = parseRetryAfter(retryAfterValue);
 
         if (response.status < 200 || response.status >= 300) {
           // Do not download a multi-megabyte error page that will be discarded.
           await response.body?.cancel().catch(() => {});
-          if (attempt < retries && RETRYABLE_STATUS.has(response.status)) {
+          const hintedDelay = retryAfterMs(retryAfterValue);
+          const hintAllowsRetry = hintedDelay === undefined || hintedDelay <= RETRY_AFTER_MAX_MS;
+          if (attempt < retries && RETRYABLE_STATUS.has(response.status) && hintAllowsRetry) {
             attempt++;
-            await sleep(retryDelay(attempt), signal);
+            await sleep(hintedDelay ?? retryDelay(attempt), signal);
             continue;
           }
           // A later error must not throw away bytes from an earlier attempt.

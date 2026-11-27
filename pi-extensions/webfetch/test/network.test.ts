@@ -404,6 +404,52 @@ test("fetchPinned retries one 503 and returns the successful response", async (t
   assert.equal(new TextDecoder().decode(result.bytes), "recovered");
 });
 
+test("fetchPinned skips a 503 retry when Retry-After is too long", async (t) => {
+  let requests = 0;
+  const { server, port } = await startServer((_request, response) => {
+    requests++;
+    response.writeHead(503, { "content-type": "text/plain", "retry-after": "120" });
+    response.end("busy");
+  });
+  t.after(() => stopServer(server));
+
+  const result = await fetchPinned(`http://long-retry.test:${port}/busy`, AbortSignal.timeout(5000), {
+    allowPrivate: true,
+    resolver: fixedResolver("127.0.0.1"),
+    retries: 1,
+    retryDelayMs: () => 1,
+  });
+
+  assert.equal(requests, 1);
+  assert.equal(result.status, 503);
+  assert.equal(result.retryAfter, "120 s");
+});
+
+test("fetchPinned retries a 503 immediately when Retry-After is zero", async (t) => {
+  let requests = 0;
+  const { server, port } = await startServer((_request, response) => {
+    requests++;
+    if (requests === 1) {
+      response.writeHead(503, { "content-type": "text/plain", "retry-after": "0" });
+      response.end("busy");
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("recovered");
+  });
+  t.after(() => stopServer(server));
+
+  const result = await fetchPinned(`http://zero-retry.test:${port}/busy`, AbortSignal.timeout(5000), {
+    allowPrivate: true,
+    resolver: fixedResolver("127.0.0.1"),
+    retries: 1,
+  });
+
+  assert.equal(requests, 2);
+  assert.equal(result.status, 200);
+  assert.equal(new TextDecoder().decode(result.bytes), "recovered");
+});
+
 test("fetchPinned caps the body at maxBytes", async (t) => {
   const body = Buffer.alloc(64, 0x61);
   const { server, port } = await startServer((_request, response) => {

@@ -331,6 +331,36 @@ test("wait collects a background run without waking the parent again", async () 
 	manager.dispose();
 });
 
+test("resuming a completed background run does not notify the parent again", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness);
+	await manager.spawn(ctx(), { tasks: [task("a", { background: true })] }, undefined, undefined);
+
+	await waitFor(() => harness.sessions.has("a"));
+	harness.releaseAll();
+	await waitFor(() => harness.sent.length > 0);
+	const sentBefore = harness.sent.length;
+
+	const session = harness.sessions.get("a")!;
+	const run = manager.listRuns()[0]!;
+	session.assistantText = "resumed";
+	session.hold();
+	const resumed = manager.control(
+		ctx(),
+		{ action: "send", id: run.summary.id, message: "one more" },
+		undefined,
+	);
+	await waitFor(() => session.promptCalls.length === 2);
+	harness.releaseAll();
+	const result = await resumed;
+	assert.equal(result.details.isError, false);
+	assert.equal(run.summary.output, "resumed");
+
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	assert.equal(harness.sent.length, sentBefore);
+	manager.dispose();
+});
+
 test("resume waits for the run, disables prompt expansion, and reports completion", async () => {
 	const harness = new Harness();
 	const manager = managerFor(harness);
@@ -567,6 +597,21 @@ test("an invalid per-task limit fails the task with a clear message", async () =
 	manager.dispose();
 });
 
+test("failed builds are trimmed by retainedSessions", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness, { maxTasksPerCall: 25, retainedSessions: 2 });
+	const tasks = Array.from({ length: 25 }, (_, index) =>
+		task(`invalid-${index}`, { maxTurns: 10_000 }),
+	);
+	const result = await manager.spawn(ctx(), { tasks }, undefined, undefined);
+
+	assert.equal(result.details.isError, true);
+	assert.equal(result.details.runs.length, 25);
+	assert.ok(manager.listRuns().length <= 2);
+	assert.ok((manager as any).runs.size <= 2);
+	manager.dispose();
+});
+
 test("startup is capped and releases the slot instead of holding it forever", async () => {
 	const harness = new Harness();
 	const never = new Promise<AgentSession>(() => {});
@@ -720,6 +765,103 @@ test("a nested spawn is limited to the definition's spawn allowlist and depth", 
 	manager.dispose();
 });
 
+test("a nested foreground run borrows its ancestor's slot when none is free", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness, { maxConcurrent: 1 });
+	const root = manager.spawn(ctx(), { tasks: [task("worker", { template: "worker" })] }, undefined, undefined);
+	await waitFor(() => harness.active === 1);
+	const parent = manager.listRuns()[0]!;
+	const nested = manager.spawn(
+		ctx(),
+		{ tasks: [task("nested-scout", { agent: "scout", template: undefined })] },
+		undefined,
+		undefined,
+		parent,
+	);
+	await waitFor(() => harness.sessions.has("nested-scout"));
+	const child = manager.listRuns().find((run) => run.summary.name === "nested-scout")!;
+	assert.equal(child.summary.status, "running");
+	assert.equal(child.slotBorrowedFrom, parent.summary.id);
+
+	harness.sessions.get("nested-scout")!.release();
+	const result = await nested;
+	assert.equal(result.details.isError, false);
+	assert.equal(child.summary.status, "completed");
+
+	harness.releaseAll();
+	await root;
+	manager.dispose();
+});
+
+test("writers waiting on the lock do not occupy concurrency slots", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness, { maxConcurrent: 2 });
+	const spawned = manager.spawn(
+		ctx(),
+		{
+			tasks: [
+				task("w1", { template: "worker" }),
+				task("w2", { template: "worker" }),
+				task("w3", { template: "worker" }),
+				task("w4", { template: "worker" }),
+				task("scout-reader"),
+			],
+		},
+		undefined,
+		undefined,
+	);
+	await waitFor(() => harness.sessions.has("w1") && harness.sessions.has("scout-reader"));
+	const byName = (name: string) => manager.listRuns().find((run) => run.summary.name === name)!;
+	assert.equal(byName("w1").summary.status, "running");
+	assert.equal(byName("scout-reader").summary.status, "running");
+	assert.equal(harness.sessions.has("w2"), false);
+
+	for (const name of ["w1", "scout-reader", "w2", "w3", "w4"]) {
+		await waitFor(() => harness.sessions.has(name));
+		harness.sessions.get(name)!.release();
+	}
+	await spawned;
+	assert.ok(manager.listRuns().every((run) => run.summary.status === "completed"));
+	manager.dispose();
+});
+
+test("a nested scout starts while another writer waits for the lock", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness, { maxConcurrent: 2 });
+	const root = manager.spawn(
+		ctx(),
+		{ tasks: [task("w1", { template: "worker" }), task("w2", { template: "worker" })] },
+		undefined,
+		undefined,
+	);
+	await waitFor(() => harness.sessions.has("w1"));
+	await waitFor(() => manager.listRuns().length === 2);
+	// w2 is waiting for the writer lock and must not hold the second slot.
+	assert.equal(harness.sessions.has("w2"), false);
+
+	const parent = manager.listRuns().find((run) => run.summary.name === "w1")!;
+	const nested = manager.spawn(
+		ctx(),
+		{ tasks: [task("nested-scout", { agent: "scout", template: undefined })] },
+		undefined,
+		undefined,
+		parent,
+	);
+	await waitFor(() => harness.sessions.has("nested-scout"));
+	assert.equal(
+		manager.listRuns().find((run) => run.summary.name === "nested-scout")?.summary.status,
+		"running",
+	);
+
+	harness.sessions.get("nested-scout")!.release();
+	await nested;
+	harness.sessions.get("w1")!.release();
+	await waitFor(() => harness.sessions.has("w2"));
+	harness.sessions.get("w2")!.release();
+	await root;
+	manager.dispose();
+});
+
 test("maxDepth disables nested spawns", async () => {
 	const harness = new Harness();
 	const manager = managerFor(harness, { maxDepth: 1 });
@@ -788,6 +930,7 @@ test("a failed resume preserves the previous fork report", async () => {
 	assert.equal(run.summary.output, "first report");
 
 	session.hold();
+	session.assistantText = "Let me check...";
 	session.stopReason = "error";
 	session.errorMessage = "provider failed";
 	const resumed = manager.control(
@@ -834,9 +977,40 @@ test("an agent definition supplies tools, model, thinking, and nesting", async (
 	assert.equal(run.summary.model, "opencode/deepseek-flash");
 	assert.equal(run.summary.thinking, "low");
 	assert.deepEqual(run.summary.tools, ["read"]);
-	assert.deepEqual(run.summary.spawnAgents, ["scout"]);
+	assert.deepEqual(run.spawnAllowlist, ["scout"]);
 	harness.releaseAll();
 	await spawned;
+	manager.dispose();
+	fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("definition warnings appear once per spawn call", async () => {
+	const harness = new Harness();
+	const manager = managerFor(harness);
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-warnings-"));
+	const agentsDir = path.join(root, ".pi", "agents");
+	fs.mkdirSync(agentsDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(agentsDir, "warned.md"),
+		`---\nname: warned\ndescription: Warned scout\ntools: read\nsurprise: value\n---\nRead only.`,
+	);
+	const spawned = manager.spawn(
+		ctx({ cwd: root }),
+		{
+			tasks: [
+				task("warn-a", { agent: "warned", template: undefined }),
+				task("warn-b", { agent: "warned", template: undefined }),
+			],
+		},
+		undefined,
+		undefined,
+	);
+	await waitFor(() => harness.active === 2);
+	harness.releaseAll();
+	const result = await spawned;
+	const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+	const matches = text.match(/unknown key "surprise" ignored/g) ?? [];
+	assert.equal(matches.length, 1);
 	manager.dispose();
 	fs.rmSync(root, { recursive: true, force: true });
 });
