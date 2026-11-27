@@ -51,7 +51,7 @@ JavaScript-rendered pages (no browser), PDFs and other binary formats, crawling,
 ## Tests
 
 ```sh
-cd ~/dev/agents-stuff/pi-extensions/webfetch
+cd pi-extensions/webfetch   # from the repo root
 npm test
 ```
 
@@ -59,4 +59,5 @@ npm test
 
 ## Install
 
-Already in place at `~/dev/agents-stuff/pi-extensions/webfetch/`. Dependencies (`defuddle`, `linkedom`, `undici`) are installed in `node_modules/`; if you move the directory, run `npm install` again.
+Dependencies (`defuddle`, `linkedom`, `undici`) live in `node_modules/` and are
+not committed; run `npm install` in this directory after cloning or moving it.

@@ -162,10 +162,10 @@ test("a short selected result is not replaced by whole-page fallback text", asyn
 
 test("a GitHub login shell is reported as blocked, not as extracted content", async () => {
   const body = "<p>You signed in with another tab or window. Reload to refresh your session. You signed out in another tab or window. Reload to refresh your session.</p>".repeat(8);
-  const shell = `<!doctype html><html><head><title>Home · termux/termux-app Wiki · GitHub</title></head><body><article><h1>Home</h1>${body}</article></body></html>`;
+  const shell = `<!doctype html><html><head><title>Home · octocat/Hello-World Wiki · GitHub</title></head><body><article><h1>Home</h1>${body}</article></body></html>`;
 
   await assert.rejects(
-    extract(shell, "https://github.com/termux/termux-app/wiki", "markdown"),
+    extract(shell, "https://github.com/octocat/Hello-World/wiki", "markdown"),
     (error: unknown) =>
       error instanceof FetchFailure && error.kind === "blocked" && /GitHub login shell/.test(error.message),
   );
@@ -176,7 +176,7 @@ test("a Cloudflare bot check is reported as blocked", async () => {
   const wall = `<!doctype html><html><head><title>Just a moment...</title></head><body>${body}</body></html>`;
 
   await assert.rejects(
-    extract(wall, "https://wiki.termux.com/wiki/Termux:Styling", "markdown"),
+    extract(wall, "https://wiki.example.com/wiki/Styling", "markdown"),
     (error: unknown) =>
       error instanceof FetchFailure && error.kind === "blocked" && /bot check/i.test(error.message),
   );
@@ -217,9 +217,9 @@ test("titles skip a site wordmark and a generic Home shell", async () => {
   const hf = await extract(huggingFace, "https://huggingface.co/meta-llama/Llama-3.2-1B", "markdown");
   assert.equal(hf.title, "meta-llama/Llama-3.2-1B");
 
-  const github = `<!doctype html><html><head><title>Home · termux/termux-app Wiki · GitHub</title></head><body><article><h1>Home</h1>${prose}</article></body></html>`;
-  const wiki = await extract(github, "https://github.com/termux/termux-app/wiki", "markdown");
-  assert.match(wiki.title ?? "", /termux-app/);
+  const github = `<!doctype html><html><head><title>Home · octocat/Hello-World Wiki · GitHub</title></head><body><article><h1>Home</h1>${prose}</article></body></html>`;
+  const wiki = await extract(github, "https://github.com/octocat/Hello-World/wiki", "markdown");
+  assert.match(wiki.title ?? "", /Hello-World/);
   assert.doesNotMatch(wiki.title ?? "", /^Home$/);
 });
 

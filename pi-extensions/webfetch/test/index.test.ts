@@ -367,7 +367,7 @@ test("a title-only page and a bot wall are error results", async (t) => {
   assert.match(emptyResult.details.error, /^\[webfetch:empty\]/);
 
   const shellBody = "<p>You signed in with another tab or window. Reload to refresh your session. You signed out in another tab or window. Reload to refresh your session.</p>".repeat(8);
-  const shell = `<!doctype html><html><head><title>Home · termux/termux-app Wiki · GitHub</title></head><body><article><h1>Home</h1>${shellBody}</article></body></html>`;
+  const shell = `<!doctype html><html><head><title>Home · octocat/Hello-World Wiki · GitHub</title></head><body><article><h1>Home</h1>${shellBody}</article></body></html>`;
   const wallServer = await startServer((_request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(shell);

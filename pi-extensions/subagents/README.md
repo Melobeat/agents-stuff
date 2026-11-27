@@ -6,15 +6,10 @@ gives each child a tool budget, and runs it foreground or in the background.
 
 ## Install
 
-This is a local extension at:
-
-```
-~/dev/agents-stuff/pi-extensions/subagents/
-```
-
-Pi discovers it automatically. Restart pi or run `/reload` after changing the
-extension or its config. `index.ts` is the entry point; keep the other files
-alongside it.
+This is a local extension. Put `index.ts` in its own directory under
+`~/.pi/agent/extensions/` (or a project's `.pi/extensions/`) and keep the other
+files alongside it. Pi discovers it automatically; restart pi or run `/reload`
+after changing the extension or its config.
 
 ## What the model sees
 
@@ -337,8 +332,9 @@ available to the parent.
   preset inherits `codemode`, so several concurrent workers can exhaust the
   pool; scripts wait up to 60 seconds and then fail. Raise the limit or lower
   `maxConcurrent` if that happens. Each worker may use up to 256 MB.
-- Android may kill a backgrounded Termux process. In-process background runs
-  die with pi; they are not durable across app switches or process restarts.
+- In-process background runs die with the pi process. They are not durable: a
+  process restart, or an OS that suspends and kills a backgrounded process,
+  loses them. Keep long jobs in the foreground.
 - A foreground child that asks a question blocks the parent's tool call. Use
   `/subagents` to answer, or run agents that may need clarification in the
   background.
@@ -348,7 +344,7 @@ available to the parent.
 Pure unit tests:
 
 ```bash
-cd ~/dev/agents-stuff/pi-extensions/subagents
+cd pi-extensions/subagents   # from the repo root
 npm test
 # or: node --import ./tests/pi-modules.ts --test tests/*.test.ts
 ```
