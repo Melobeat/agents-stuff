@@ -1,0 +1,9 @@
+{
+  "name": "pi-subagents-local",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./tests/pi-modules.ts --test tests/*.test.ts",
+    "test:smoke": "./tests/smoke-foreground.sh"
+  }
+}

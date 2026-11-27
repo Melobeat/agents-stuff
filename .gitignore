@@ -1,0 +1,10 @@
+node_modules/
+
+# secrets
+.env
+.env.*
+
+# logs and OS/editor cruft
+*.log
+.DS_Store
+*.swp
