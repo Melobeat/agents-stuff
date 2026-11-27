@@ -1,12 +1,18 @@
 # agents-stuff
 
-Local [pi](https://github.com/earendil-works/pi) extensions: isolated child
-agents and a web page reader.
+Local [pi](https://github.com/earendil-works/pi) extensions and skills: isolated
+child agents, a web page reader, and search over your own session history.
 
 | Path | Extension |
 |---|---|
 | [`pi-extensions/subagents/`](pi-extensions/subagents/README.md) | `subagent` / `subagent_control` tools: run isolated child agents foreground or in the background, from inline roles or reusable markdown definitions. |
 | [`pi-extensions/webfetch/`](pi-extensions/webfetch/README.md) | `webfetch` tool: read a URL as clean markdown, text, or raw HTML, with chunking, a two-layer cache, and an SSRF guard. |
+
+## Skills
+
+| Path | Skill |
+|---|---|
+| [`skills/pi-sessions/`](skills/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
 
 ## Install
 
@@ -16,6 +22,14 @@ the repo root so edits here take effect in pi:
 ```sh
 ln -s "$PWD/pi-extensions/subagents" ~/.pi/agent/extensions/subagents
 ln -s "$PWD/pi-extensions/webfetch"  ~/.pi/agent/extensions/webfetch
+```
+
+Pi discovers personal skills in `~/.pi/agent/skills/`. Link the skill folder the
+same way:
+
+```sh
+mkdir -p ~/.pi/agent/skills
+ln -s "$PWD/skills/pi-sessions" ~/.pi/agent/skills/pi-sessions
 ```
 
 Then restart pi or run `/reload`. `webfetch` needs its dependencies:
