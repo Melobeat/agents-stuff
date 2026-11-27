@@ -104,7 +104,7 @@ export function resolveTools(
 	const missing = tools.filter((tool) => !parentSet.has(tool));
 	if (missing.length > 0) {
 		throw new SpecError(
-			`These tools are not active in the parent session: ${missing.join(", ")}. Use only names from your active tool list.`,
+			`These tools are not active in the parent session: ${missing.join(", ")}. Active: ${[...parentSet].sort().join(", ")}. Omit tools to inherit them.`,
 		);
 	}
 
@@ -118,8 +118,12 @@ export function validateSpec(spec: TaskSpec, definitions?: DefinitionSet): Agent
 			"Each task needs a context brief. Include the goal, scope, relevant paths, constraints, and what to return.",
 		);
 	}
+	// Models send blank strings for "not set"; treat them as omitted.
+	if (spec.agent !== undefined && !spec.agent.trim()) spec.agent = undefined;
+	if (spec.model !== undefined && !spec.model.trim()) spec.model = undefined;
 	if (spec.agent && spec.template) {
-		throw new SpecError("Use agent or template, not both.");
+		// Models send both fields; prefer `agent` as documented instead of failing the run.
+		spec.template = undefined;
 	}
 
 	let preset: AgentPreset | undefined;
@@ -137,9 +141,6 @@ export function validateSpec(spec: TaskSpec, definitions?: DefinitionSet): Agent
 		);
 	}
 
-	if (spec.model !== undefined && !spec.model.trim()) {
-		throw new SpecError("model must be a non-empty string when provided.");
-	}
 	if (spec.thinking !== undefined && !(THINKING_LEVELS as readonly string[]).includes(spec.thinking)) {
 		throw new SpecError(`thinking must be one of ${THINKING_LEVELS.join(", ")}.`);
 	}

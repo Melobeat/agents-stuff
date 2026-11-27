@@ -15,6 +15,18 @@ test("validateSpec requires a task and context", () => {
 	assert.throws(() => validateSpec({ role: "r", task: "x", context: "  " }), SpecError);
 });
 
+test("agent wins when both agent and template are set", () => {
+	const preset = validateSpec({ agent: "scout", template: "reviewer", task: "x", context: "y" });
+	assert.equal(preset?.name, "scout");
+});
+
+test("blank agent and model overrides are treated as omitted", () => {
+	const spec = { agent: "", model: "  ", task: "x", context: "y", template: "scout" as const };
+	assert.doesNotThrow(() => validateSpec(spec));
+	assert.equal(spec.agent, undefined);
+	assert.equal(spec.model, undefined);
+});
+
 test("scout defaults to read tools available in the parent", () => {
 	const result = resolveTools({ template: "scout", task: "x", context: "y" }, TEMPLATES.scout, parentTools);
 	assert.equal(result.access, "read");
@@ -38,6 +50,13 @@ test("unknown and orchestration tools are rejected", () => {
 	assert.throws(
 		() => resolveTools({ role: "r", task: "x", context: "y", tools: ["subagent"] }, undefined, parentTools),
 		SpecError,
+	);
+});
+
+test("the unknown-tool error lists the active tools", () => {
+	assert.throws(
+		() => resolveTools({ role: "r", task: "x", context: "y", tools: ["nope"] }, undefined, parentTools),
+		/Active: .*read.*Omit tools to inherit them\./,
 	);
 });
 

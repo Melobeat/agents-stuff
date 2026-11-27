@@ -29,8 +29,9 @@ test("unknown models and missing credentials fail clearly", () => {
 	assert.throws(() => resolveTaskModel(ctx(), "nope/nope", []), /Unknown model/);
 	assert.throws(
 		() => resolveTaskModel(ctx({ modelRegistry: { ...ctx().modelRegistry, hasConfiguredAuth: () => false } }), "opencode/deepseek-flash", []),
-		/no configured credentials/,
+		/no configured credentials. Omit model to inherit the parent model/,
 	);
+	assert.equal(resolveTaskModel(ctx(), "", []), undefined);
 });
 
 test("scoped models constrain explicit overrides", () => {

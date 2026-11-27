@@ -247,16 +247,10 @@ export function resolveAgentPreset(
 	spec: { agent?: string; template?: string },
 	definitions?: DefinitionSet,
 ): AgentPreset | undefined {
-	if (spec.agent && spec.template) {
-		throw new Error("Use agent or template, not both.");
-	}
-	if (spec.agent) {
-		return definitions?.agents.get(spec.agent) ?? TEMPLATES[spec.agent as keyof typeof TEMPLATES];
-	}
-	if (spec.template) {
-		return definitions?.agents.get(spec.template) ?? TEMPLATES[spec.template as keyof typeof TEMPLATES];
-	}
-	return undefined;
+	// `agent` wins when both are set: models routinely send both.
+	const name = spec.agent || spec.template;
+	if (!name) return undefined;
+	return definitions?.agents.get(name) ?? TEMPLATES[name as keyof typeof TEMPLATES];
 }
 
 export function availableAgentNames(definitions?: DefinitionSet): string[] {

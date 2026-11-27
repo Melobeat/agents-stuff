@@ -51,7 +51,9 @@ export function resolveTaskModel(
 	if (!model) throw new SpecError(`Unknown model "${trimmed}". Use a provider/model id available to this session.`);
 
 	if (registry.hasConfiguredAuth && !registry.hasConfiguredAuth(model)) {
-		throw new SpecError(`Model "${modelRef(model)}" has no configured credentials.`);
+		throw new SpecError(
+			`Model "${modelRef(model)}" has no configured credentials. Omit model to inherit the parent model.`,
+		);
 	}
 
 	const scoped = ctx.scopedModels ?? [];

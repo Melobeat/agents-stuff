@@ -41,7 +41,7 @@ export const TaskSchema = Type.Object({
 	),
 	template: Type.Optional(
 		StringEnum(Object.keys(TEMPLATES) as [string, ...string[]], {
-			description: "Built-in starter role. Prefer agent for a saved definition.",
+			description: "Built-in starter role (alias for agent). Ignored when agent is set.",
 		}),
 	),
 	role: Type.Optional(
@@ -71,7 +71,7 @@ export const TaskSchema = Type.Object({
 	model: Type.Optional(
 		Type.String({
 			description:
-				"Optional model override (`provider/model` or a bare id). Must be available to this session and allowed by allowedModels.",
+				"Optional model override (`provider/model` or a bare id). Must be available to this session and allowed by allowedModels. Omit to inherit the parent model.",
 		}),
 	),
 	thinking: Type.Optional(ThinkingEnum),

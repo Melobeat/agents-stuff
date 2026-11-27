@@ -117,7 +117,7 @@ test("resolveAgentPreset prefers definitions and falls back to built-in template
 	assert.equal(resolveAgentPreset({ agent: "custom" }, loaded)?.name, "custom");
 	assert.equal(resolveAgentPreset({ agent: "scout" })?.name, "scout");
 	assert.equal(resolveAgentPreset({ template: "reviewer" })?.name, "reviewer");
-	assert.throws(() => resolveAgentPreset({ agent: "scout", template: "reviewer" }), /not both/);
+	assert.equal(resolveAgentPreset({ agent: "scout", template: "reviewer" })?.name, "scout");
 	dirs.cleanup();
 });
 
