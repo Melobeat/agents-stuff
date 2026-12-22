@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
+import {
+	SessionManager,
+	SettingsManager,
+	createAgentSession,
+} from "@earendil-works/pi-coding-agent";
 import { createChildSettings, findMissingChildTools, needsMcp } from "../child.ts";
 import type { Run } from "../types.ts";
 
@@ -24,4 +32,26 @@ test("missing-tool warnings ignore asynchronously connected MCP tools", () => {
 		["tool_search"],
 	);
 	assert.deepEqual(findMissingChildTools(["mcp__server__tool"], active), []);
+});
+
+test("core read-only built-ins activate from an explicit child tool allowlist", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-child-tools-"));
+	const agentDir = path.join(dir, "agent");
+	fs.mkdirSync(agentDir);
+	const settingsManager = SettingsManager.create(dir, agentDir, { projectTrusted: false });
+	const { session } = await createAgentSession({
+		cwd: dir,
+		agentDir,
+		tools: ["read", "grep", "find", "ls"],
+		settingsManager,
+		sessionManager: SessionManager.inMemory(dir),
+	});
+	try {
+		for (const tool of ["read", "grep", "find", "ls"]) {
+			assert.ok(session.getActiveToolNames().includes(tool), `${tool} should be active`);
+		}
+	} finally {
+		session.dispose();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

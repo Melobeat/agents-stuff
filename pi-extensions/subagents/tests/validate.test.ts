@@ -107,25 +107,33 @@ test("fork cap rejects oversized context with guidance", () => {
 	assert.doesNotThrow(() => checkForkCap(100_000, 100_000));
 });
 
-test("run limits default to the config and accept per-task overrides", () => {
+test("run limits default to the config and accept tighter per-task overrides", () => {
 	assert.deepEqual(resolveLimits({}, DEFAULT_CONFIG), {
 		maxTurns: DEFAULT_CONFIG.maxTurns,
 		maxDurationMs: DEFAULT_CONFIG.maxDurationMs,
 	});
-	assert.deepEqual(resolveLimits({ maxTurns: 500, maxDurationMs: 1_000 }, DEFAULT_CONFIG), {
-		maxTurns: 500,
+	assert.deepEqual(resolveLimits({ maxTurns: 40, maxDurationMs: 1_000 }, DEFAULT_CONFIG), {
+		maxTurns: 40,
 		maxDurationMs: 1_000,
 	});
 });
 
+test("config budgets are a hard ceiling for task overrides", () => {
+	assert.throws(() => resolveLimits({ maxTurns: DEFAULT_CONFIG.maxTurns + 1 }, DEFAULT_CONFIG), SpecError);
+	assert.throws(
+		() => resolveLimits({ maxDurationMs: DEFAULT_CONFIG.maxDurationMs + 1 }, DEFAULT_CONFIG),
+		SpecError,
+	);
+	assert.throws(() => resolveLimits({ maxTurns: 501 }, DEFAULT_CONFIG), /configured budget/);
+});
+
 test("run limit overrides are validated instead of silently clamped", () => {
-	for (const maxTurns of [0, 501, 2.5]) {
+	for (const maxTurns of [0, 2.5, -1]) {
 		assert.throws(() => resolveLimits({ maxTurns }, DEFAULT_CONFIG), SpecError);
 	}
-	for (const maxDurationMs of [999, 7_200_001, 1.5]) {
+	for (const maxDurationMs of [999, 1.5, -1]) {
 		assert.throws(() => resolveLimits({ maxDurationMs }, DEFAULT_CONFIG), SpecError);
 	}
-	assert.throws(() => resolveLimits({ maxTurns: 501 }, DEFAULT_CONFIG), /between 1 and 500/);
 });
 
 test("bash and powershell participate in the writer lock", () => {
@@ -153,4 +161,43 @@ test("an explicit empty preset tool list produces no tools", () => {
 		"edit",
 		"write",
 	]);
+});
+
+test("built-in read-only templates keep core read tools even when inactive in parent", () => {
+	const parentOnlyBash = ["bash", "subagent", "subagent_control"];
+	for (const template of ["scout", "reviewer", "oracle"] as const) {
+		const result = resolveTools(
+			{ template, task: "x", context: "y" },
+			TEMPLATES[template],
+			parentOnlyBash,
+		);
+		assert.equal(result.access, "read");
+		assert.deepEqual(result.tools, ["read", "grep", "find", "ls"]);
+	}
+});
+
+test("custom definition and task tool lists still reject inactive parent tools", () => {
+	const parentOnlyBash = ["bash"];
+	const custom = { ...TEMPLATES.scout, name: "custom", source: "user" as const, tools: ["read"] };
+	assert.throws(
+		() => resolveTools({ agent: "custom", task: "x", context: "y" }, custom, parentOnlyBash),
+		SpecError,
+	);
+	assert.throws(
+		() =>
+			resolveTools(
+				{ template: "scout", task: "x", context: "y", tools: ["read"] },
+				TEMPLATES.scout,
+				parentOnlyBash,
+			),
+		SpecError,
+	);
+});
+
+test("lead template resolves as a write template with specialist spawns", () => {
+	const lead = TEMPLATES.lead;
+	assert.equal(lead.access, "write");
+	assert.equal(lead.tools, undefined);
+	assert.deepEqual(lead.spawnAgents, ["scout", "worker", "reviewer", "oracle"]);
+	assert.doesNotThrow(() => validateSpec({ template: "lead", task: "x", context: "y" }));
 });

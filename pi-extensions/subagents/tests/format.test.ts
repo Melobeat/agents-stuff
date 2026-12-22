@@ -35,15 +35,23 @@ test("truncateChars reports the omitted amount within maxChars", () => {
 	assert.equal(Number(match[1]), text.length - head.length);
 });
 
-test("truncateChars returns only the head when no suffix fits", () => {
-	const result = truncateChars("abcdef", 3, "Test");
-	assert.equal(result, "abc");
+test("truncateChars keeps a short marker at tiny budgets", () => {
+	assert.equal(truncateChars("abcdef", 3, "Test"), "ab…");
+	assert.equal(truncateChars("abcdef", 1, "Test"), "…");
+	assert.equal(truncateChars("abcdef", 0, "Test"), "");
+	for (const limit of [1, 2, 3, 4, 5]) {
+		const result = truncateChars("abcdefghij", limit, "Test");
+		assert.ok(result.length <= limit);
+		assert.ok(result.includes("…"));
+	}
 });
 
-test("truncateChars does not split surrogate pairs", () => {
+test("truncateChars does not split surrogate pairs at tiny budgets", () => {
 	const result = truncateChars("a😀b", 2, "Test");
-	assert.equal(result, "a");
+	assert.equal(result, "a…");
 	assert.ok(result.length <= 2);
+	assert.equal(truncateChars("😀bc", 2, "Test"), "…");
+	assert.ok(truncateChars("😀bc", 2, "Test").length <= 2);
 });
 
 test("statusIcon maps statuses and paints the tone", () => {

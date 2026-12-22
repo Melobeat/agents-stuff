@@ -83,7 +83,8 @@ export default function (pi: ExtensionAPI) {
 				const mark = statusIcon(s.status);
 				const nesting = s.depth > 1 ? ` · d${s.depth}${s.parentName ? `/${s.parentName}` : ""}` : "";
 				const stalled = s.stalled ? " · stalled" : "";
-				return `${mark} ${s.name} [${s.id}] ${s.status}${nesting}${stalled} · ${s.background ? "bg" : "fg"} · ${s.access} · ${s.task.replace(/\s+/g, " ").slice(0, 50)}`;
+				const retired = s.retired ? " · retired" : "";
+				return `${mark} ${s.name} [${s.id}] ${s.status}${nesting}${stalled}${retired} · ${s.background ? "bg" : "fg"} · ${s.access} · ${s.task.replace(/\s+/g, " ").slice(0, 50)}`;
 			});
 			const byLabel = new Map(labels.map((label, index) => [label, runs[index]!]));
 			const selected = await ctx.ui.select("Subagents", labels);
@@ -100,15 +101,19 @@ export default function (pi: ExtensionAPI) {
 
 			if (action === "message") {
 				const waiting = run.summary.status === "waiting";
+				const running =
+					run.summary.status === "running" || run.summary.status === "queued";
 				const message = await ctx.ui.input(
 					waiting
 						? `Answer ${run.summary.name} [${run.summary.id}]`
-						: `Message ${run.summary.name} [${run.summary.id}]`,
+						: running
+							? `Message ${run.summary.name} [${run.summary.id}]`
+							: `Resume ${run.summary.name} [${run.summary.id}]`,
 					waiting
 						? "The child is paused on a question..."
-						: run.summary.status === "running"
+						: running
 							? "Steer at the next turn boundary..."
-							: "Start another turn...",
+							: "Start another turn in this session...",
 				);
 				if (!message?.trim()) return;
 				try {

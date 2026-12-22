@@ -78,6 +78,29 @@ test("new nesting, stall, startup, and combined-output fields have safe defaults
 	assert.equal(DEFAULT_CONFIG.startupTimeoutMs, 30_000);
 	assert.equal(DEFAULT_CONFIG.maxCombinedChars, 120_000);
 	assert.deepEqual(DEFAULT_CONFIG.allowedModels, []);
+	assert.equal(DEFAULT_CONFIG.contextRetirement, true);
+	assert.equal(DEFAULT_CONFIG.retainedResults, 100);
+});
+
+test("contextRetirement parses booleans with type warnings", () => {
+	const off = readConfig(JSON.stringify({ contextRetirement: false }));
+	assert.equal(off.config.contextRetirement, false);
+	assert.deepEqual(off.warnings, []);
+	off.cleanup();
+	const bad = readConfig(JSON.stringify({ contextRetirement: "yes" }));
+	assert.equal(bad.config.contextRetirement, true);
+	assert.match(bad.warnings[0] ?? "", /must be a boolean/);
+	bad.cleanup();
+});
+
+test("retainedResults is clamped with warnings", () => {
+	const high = readConfig(JSON.stringify({ retainedResults: 5000 }));
+	assert.equal(high.config.retainedResults, 1000);
+	assert.match(high.warnings[0] ?? "", /retainedResults 5000/);
+	high.cleanup();
+	const low = readConfig(JSON.stringify({ retainedResults: 0 }));
+	assert.equal(low.config.retainedResults, 1);
+	low.cleanup();
 });
 
 test("allowedModels accepts an array of strings and ignores bad entries", () => {

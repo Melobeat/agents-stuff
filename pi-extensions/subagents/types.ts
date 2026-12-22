@@ -3,7 +3,7 @@ import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ScopedModel } from "@earendil-works/pi-coding-agent";
 
 export type Access = "read" | "write";
-export type TemplateName = "scout" | "worker" | "reviewer" | "oracle";
+export type TemplateName = "scout" | "worker" | "reviewer" | "oracle" | "lead";
 
 export type RunStatus =
 	| "queued"
@@ -41,6 +41,8 @@ export interface Config {
 	questionTimeoutMs: number;
 	startupTimeoutMs: number;
 	allowedModels: string[];
+	contextRetirement: boolean;
+	retainedResults: number;
 }
 
 /**
@@ -82,6 +84,8 @@ export interface TaskSpec {
 	maxTurns?: number;
 	/** Override the configured wall-clock budget (ms) for this task. */
 	maxDurationMs?: number;
+	/** Paths relative to cwd and/or result:<name>#<n> refs to embed as complete evidence. */
+	files?: string[];
 }
 
 export interface RunLimits {
@@ -93,12 +97,18 @@ export interface SpawnParams {
 	tasks: TaskSpec[];
 }
 
-export type ControlAction = "wait" | "send" | "cancel" | "list" | "answer" | "agents";
+export type ControlAction = "wait" | "send" | "resume" | "cancel" | "list" | "answer" | "agents" | "result";
 
 export interface ControlParams {
 	action: ControlAction;
 	id?: string;
 	message?: string;
+	/** Result ref (result:<name>#<n>) for action "result". */
+	ref?: string;
+	/** Character offset for paged result reads. */
+	offset?: number;
+	/** Maximum characters per result page. */
+	maxChars?: number;
 }
 
 export interface PendingQuestion {
@@ -142,6 +152,12 @@ export interface RunSummary {
 	stalled?: boolean;
 	/** Pending question text while status is waiting. */
 	question?: string;
+	/** Durable result artifact ref, when persistence succeeded. */
+	resultRef?: string;
+	/** Context retirement after threshold compaction blocks further work. */
+	retired?: boolean;
+	/** Effective model context window when known. */
+	contextWindow?: number;
 }
 
 export interface Run {
@@ -199,8 +215,22 @@ export interface Run {
 	resumePreviousOutput?: string;
 	/** Set when a TUI resume should report completion like a background run. */
 	notifyOnComplete?: boolean;
+	/** Allows a TUI resume notification even though the run is marked collected. */
+	forceCompletionNotify?: boolean;
 	/** Set when a send-initiated resume must not notify the parent again. */
 	suppressCompletion?: boolean;
+	/** Resolves foreground spawn waits as soon as the run enters waiting. */
+	waitingWaiters?: Array<() => void>;
+	/** Set when threshold context retirement has disabled further work. */
+	retired?: boolean;
+	/** Durable retirement guidance sent to the child and bridged once if needed. */
+	retirementGuidance?: string;
+	/** One-shot context bridge pending until the guidance is visible in context. */
+	retirementBridgePending?: boolean;
+	/** Whether the retirement custom entry has already been appended. */
+	retirementEntryAppended?: boolean;
+	/** Whether the overflow reminder has already been appended. */
+	overflowReminderShown?: boolean;
 }
 
 export type DisplayItem =
@@ -216,6 +246,13 @@ export interface ControlDetails {
 	action: ControlAction | "error";
 	runs: RunSummary[];
 	isError: boolean;
+	result?: {
+		ref: string;
+		offset: number;
+		totalChars: number;
+		nextOffset?: number;
+		truncated: boolean;
+	};
 }
 
 export interface QuestionDetails {

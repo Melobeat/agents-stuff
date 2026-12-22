@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { THINKING_LEVELS } from "./definitions.ts";
 import type { SubagentManager } from "./manager.ts";
 import { TEMPLATES } from "./prompts.ts";
+import { installRetirementHooks } from "./retirement.ts";
 import type {
 	ControlAction,
 	ControlDetails,
@@ -21,7 +22,7 @@ import {
 	renderSubagentResult,
 } from "./ui.ts";
 
-export const CONTROL_ACTIONS = ["wait", "send", "cancel", "list", "answer", "agents"] as const;
+export const CONTROL_ACTIONS = ["wait", "send", "resume", "cancel", "list", "answer", "agents", "result"] as const;
 
 const ThinkingEnum = StringEnum(THINKING_LEVELS as unknown as readonly string[], {
 	description: "Thinking level override. Defaults to the agent definition, then the parent's level.",
@@ -53,9 +54,15 @@ export const TaskSchema = Type.Object({
 	task: Type.String({ description: "The bounded task to complete. Be specific about the deliverable." }),
 	context: Type.String({
 		description:
-			"Required self-contained brief: goal, scope, relevant paths/symbols, constraints, and what to return. The child does not inherit this conversation unless fork is true.",
+			"Required self-contained brief: goal, scope, relevant paths/symbols, constraints, and what to return. The child does not inherit this conversation unless fork is true. Use files for large explicit evidence instead of pasting it here.",
 		minLength: 1,
 	}),
+	files: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional explicit evidence: paths relative to cwd and/or result:<name>#<n> refs. Each file must be complete strict UTF-8 text within 64 KiB per file and 192 KiB total; missing, binary, or oversized files reject that task without truncation.",
+		}),
+	),
 	access: Type.Optional(
 		StringEnum(["read", "write"] as const, {
 			description:
@@ -90,14 +97,14 @@ export const TaskSchema = Type.Object({
 	maxTurns: Type.Optional(
 		Type.Number({
 			description:
-				"Override the configured model-step budget for this task (1-500). A soft reminder asks the child to report before the hard stop.",
+				"Tighten the configured model-step budget for this task (at most config maxTurns, minimum 1). A soft reminder asks the child to report before the hard stop.",
 			minimum: 1,
 			maximum: 500,
 		}),
 	),
 	maxDurationMs: Type.Optional(
 		Type.Number({
-			description: "Override the configured wall-clock budget for this task in milliseconds (1000-7200000).",
+			description: "Tighten the configured wall-clock budget for this task in milliseconds (at most config maxDurationMs, minimum 1000).",
 			minimum: 1_000,
 			maximum: 7_200_000,
 		}),
@@ -115,11 +122,36 @@ function controlParams(actions: readonly ControlAction[]) {
 	return Type.Object({
 		action: StringEnum(actions as unknown as readonly string[], {
 			description:
-				"wait: block for one id or all active runs; send: steer/resume or answer a pending question; cancel: abort; list: show runs; answer: reply to a child question; agents: list definitions.",
+				"wait: block for one id or direct active runs; send: steer a running child or answer a pending question; resume: continue a completed child; cancel: abort; list: show runs; answer: reply to a child question; agents: list definitions; result: page a durable result artifact.",
 		}),
-		id: Type.Optional(Type.String({ description: "Run id returned by subagent. Required for send, cancel, and answer." })),
+		id: Type.Optional(
+			Type.String({
+				description: "Run id returned by subagent. Required for send, resume, cancel, answer, and result-by-id.",
+			}),
+		),
 		message: Type.Optional(
-			Type.String({ description: "Message for send, or the answer for answer. Queued at the child's next turn boundary." }),
+			Type.String({
+				description:
+					"Message for send, resume, or the answer for answer. Queued at the child's next turn boundary (send) or starts a new prompt (resume).",
+			}),
+		),
+		ref: Type.Optional(
+			Type.String({
+				description: "Durable result ref (result:<name>#<n>) for action result; works after run eviction or restart.",
+			}),
+		),
+		offset: Type.Optional(
+			Type.Number({
+				description: "Character offset for paged result reads (default 0).",
+				minimum: 0,
+			}),
+		),
+		maxChars: Type.Optional(
+			Type.Number({
+				description: "Maximum characters per result page (default min(8000, maxOutputChars), max 200000).",
+				minimum: 1,
+				maximum: 200_000,
+			}),
 		),
 	});
 }
@@ -163,7 +195,7 @@ export function createSubagentTool(
 		label: "Subagent",
 		description: [
 			"Delegate one or more bounded tasks to isolated child agents with their own context and tools.",
-			"Each task carries an inline spec: agent or template, task, required context brief, access, tools, model, thinking, fork, and background.",
+			"Each task carries an inline spec: agent or template, task, required context brief, access, tools, model, thinking, fork, background, limits, and optional files evidence (paths or result refs).",
 			agentHint,
 			`Templates: ${templateLines()}`,
 		].join(" "),
@@ -197,8 +229,10 @@ export function createControlTool(manager: SubagentManager, parentRun?: Run) {
 		label: "Subagent Control",
 		description: [
 			"Manage subagents created by the `subagent` tool.",
-			"`list` shows runs and their status. `wait` blocks for one run id, or all active runs, and returns their reports.",
-			"`send` queues a message at a running child's next turn boundary, resumes a completed session, or answers a pending question.",
+			"`list` shows runs and their status. `wait` blocks for one run id, or all active direct children (root waits only on root tasks), and returns their reports.",
+			"`send` queues a message at a running child's next turn boundary or answers a pending question.",
+			"`resume` continues a completed child session with a new message and waits for the final status.",
+			"`result` pages a durable result by ref or run id (offset/maxChars) even after live-session eviction or restart.",
 			"`cancel` aborts a queued, waiting, or running child. Background children also send a completion message automatically.",
 			parentRun
 				? "A subagent can control only its own direct children."
@@ -289,5 +323,6 @@ export function createChildToolExtension(manager: SubagentManager, run: Run) {
 		pi.registerMessageRenderer("subagent-complete", (message, options, theme) =>
 			renderCompletion(message, options, theme),
 		);
+		installRetirementHooks(pi, manager, run);
 	};
 }

@@ -2,7 +2,8 @@
 
 Model-authored subagents with isolated context, plus reusable markdown agent
 definitions. The main model invents a bounded role or picks a saved definition,
-gives each child a tool budget, and runs it foreground or in the background.
+gives each child a tool budget and optional evidence files, and runs it
+foreground or in the background.
 
 ## Install
 
@@ -16,15 +17,21 @@ after changing the extension or its config.
 Root sessions get two tools:
 
 - `subagent` — spawn one or more tasks. Each task has an inline spec:
-  `agent` or `template`, `task`, required `context`, `access`, `tools`,
-  `model`, `thinking`, `fork`, and `background`.
-- `subagent_control` — `list`, `wait`, `send`, `cancel`, `answer`, or `agents`
-  (root only: list bundled templates and loaded definitions).
+  `agent` or `template`, `task`, required `context`, optional `files`, `access`,
+  `tools`, `model`, `thinking`, `fork`, `background`, `maxTurns`, and
+  `maxDurationMs`.
+- `subagent_control` — `list`, `wait`, `send`, `resume`, `cancel`, `answer`,
+  `agents`, or `result` (root only for `answer`/`agents`: list bundled templates
+  and loaded definitions).
 
 A child session also gets `ask_parent`; a child whose definition has an
 `agents` allowlist and is below `maxDepth` gets scoped `subagent` and
 `subagent_control` tools for its own direct children. The root's delegation
-policy is injected into the system prompt while `subagent` is active.
+policy is injected into the system prompt while `subagent` is active. The
+policy and nested orchestrator preambles share a concise delegation contract:
+one executor per unresolved scope, parallel independent work, the lead keeps
+architecture/review/integration, review findings are evidence, and when
+progress depends only on children the lead ends its turn rather than polling.
 
 ### Templates
 
@@ -34,9 +41,14 @@ policy is injected into the system prompt while `subagent` is active.
 | `worker` | write | `scout`, `reviewer` | Implement a bounded change and validate it. |
 | `reviewer` | read | — | Review correctness, security, regressions, and tests. |
 | `oracle` | read | — | Challenge assumptions and provide a second opinion. |
+| `lead` | write | `scout`, `worker`, `reviewer`, `oracle` | Orchestrate bounded scopes and integrate results; foreground-only like other writers. |
 
 Templates are built-in presets, not pinned models. Definitions with the same
-name override a template.
+name override a template. Built-in read-only templates (`scout`, `reviewer`,
+`oracle`) may activate pi's core read-only built-ins (`read`, `grep`, `find`,
+`ls`) in the child even when those tools are inactive in the parent. Custom
+definitions and task-level `tools` must still be a subset of the parent's active
+tools, minus orchestration tools.
 
 ## Reusable agent definitions
 
@@ -79,7 +91,8 @@ or file. Definitions are parsed with pi's YAML frontmatter parser, so quoted
 values and YAML flow/block lists work. A definition's `tools` list is
 authoritative: task `access` controls whether writes are allowed and whether the
 run is serialized, but it does not expand the list. A task-level `tools` list
-replaces it. A blank `tools:` key is treated like an omitted list.
+replaces it. A blank `tools:` key is treated like an omitted list. Custom
+definition tools must be active in the parent session.
 
 ## Examples
 
@@ -100,10 +113,24 @@ replaces it. A blank `tools:` key is treated like an omitted list.
       "context": "The diff is in the working tree. Focus on behavior changes.",
       "thinking": "low",
       "background": true
+    },
+    {
+      "name": "evidence-reader",
+      "agent": "scout",
+      "task": "Check the plan against the current implementation.",
+      "context": "Focus on conflicts between plan.md and src/core.ts.",
+      "files": ["plan.md", "src/core.ts", "result:auth-scout#1"]
     }
   ]
 }
 ```
+
+`files` accepts paths relative to the child's cwd and/or durable
+`result:<name>#<n>` refs. Each entry is read as strict UTF-8 complete text,
+framed as `<files><file name="..." bytes="...">...</file></files>` in the child
+prompt. Files are never truncated: missing, directory, binary, invalid UTF-8,
+or oversized input rejects only that task. Limits are 64 KiB per file and
+192 KiB total per task; paths are canonicalized and duplicates are removed.
 
 A model-authored role still works and needs no files:
 
@@ -120,9 +147,34 @@ A model-authored role still works and needs no files:
 }
 ```
 
-Foreground tasks block and return their reports. Background tasks return a
-handle; the parent receives a completion message when they finish, and can use
-`subagent_control({ action: "wait", id })` or `send` to continue the session.
+Foreground tasks block and return their reports. If a foreground child asks a
+question, `subagent` returns a waiting handle as soon as any foreground child
+enters `waiting`; running siblings continue under the manager and their
+completions are collectable by `wait` or delivered as notifications. Background
+tasks return a handle immediately, send a completion message when done, and can
+be steered with `send` or resumed with `resume`.
+
+## Control surface
+
+- `wait` with an id waits for that visible run. Without an id, root waits only
+  for active direct root tasks (depth 1), not grandchildren; a nested caller
+  waits for its own direct children. `list` still shows nested runs with depth
+  and parent name.
+- `send` steers a running child at its next turn boundary or answers a pending
+  question. Sending to a completed run returns an error pointing at `resume`.
+- `resume` continues a completed child session with a new message, preserving
+  identity (agent, cwd, tools, limits), waits for the final status, and returns
+  success or failure. It is for direct children only and is rejected for active,
+  retired, or evicted sessions.
+- `result` pages a durable result artifact by `ref` or by run `id`, with
+  `offset` (default 0) and `maxChars` (default `min(8000, maxOutputChars)`, max
+  200000). It works after live-session eviction and after a pi restart.
+- `cancel` aborts a queued, waiting, or running child. When a run ends in a
+  non-success terminal state (`cancelled`, `aborted`, `timeout`, `limit`,
+  `failed`), active descendants are stopped recursively; normal completion does
+  not cascade, so a nested background child can still report to the root.
+- `answer` answers a child's pending `ask_parent` question (root only).
+- `agents` lists bundled templates and loaded definitions (root only).
 
 ## Child-initiated questions
 
@@ -134,18 +186,18 @@ the child pauses until the root answers:
 subagent_control({ action: "answer", id: "<child-id>", message: "<answer>" })
 ```
 
-`send` to a waiting child answers the question instead of steering. A question
-times out after `questionTimeoutMs` (default 10 minutes) and the child receives
-the timeout as a tool error. A stale answer notification is idempotent: if the
-run already completed, `answer` reports that instead of failing.
+For a foreground child, the `subagent` tool call returns a waiting handle with
+instructions as soon as the child asks. Answer with `subagent_control answer`,
+then collect the final report with `subagent_control({ action: "wait", id })`.
+`/subagents` remains available as a fallback. `send` to a waiting child also
+answers the question instead of steering. A question times out after
+`questionTimeoutMs` (default 10 minutes) and the child receives the timeout as a
+tool error. A stale answer notification is idempotent: if the run already
+completed, `answer` reports that instead of failing.
 
-A foreground child's question pauses the parent's `subagent` tool call, so the
-root model cannot answer until that call returns. Answer it from `/subagents`,
-or run agents that may need clarification in the background. A nested child's
-question is routed to the root orchestrator rather than a blocked intermediate
-parent; if the root is itself blocked in the outer foreground call, answer from
-`/subagents`. Questions are data, not commands: prompt-template expansion is
-disabled.
+A nested child's question is routed to the root orchestrator rather than a
+blocked intermediate parent. Questions are data, not commands: prompt-template
+expansion is disabled.
 
 ## Nesting
 
@@ -157,19 +209,69 @@ Nesting is opt-in per definition, not per model-authored role:
   non-empty `agents` allowlist and `depth < maxDepth`.
 - It may spawn only names in that allowlist. A child cannot request the
   orchestration tools explicitly in `tools`.
-- A child's control tool can operate only on its own direct children.
+- A child's control tool can operate only on its own direct children (including
+  `resume` and `result` by id/ref scoping).
 - Nested background completions notify the immediate parent child; if that
   session is gone, they fall back to the root.
 - Child questions always go to the root.
 
-The built-in `worker` template may spawn `scout` and `reviewer`. A custom
-`researcher` can allow `scout`, and so on.
+The built-in `worker` template may spawn `scout` and `reviewer`. `lead` may
+spawn `scout`, `worker`, `reviewer`, and `oracle`. A custom `researcher` can
+allow `scout`, and so on.
+
+## Durable results and durability scope
+
+Child sessions themselves stay in memory and are not persisted. A retained
+session can be resumed only while the pi process stays alive. Results are
+durable: every terminal run writes a JSON artifact under
+`~/.pi/agent/subagents/results/` with metadata plus the full output/error, and
+receives a stable model-facing ref like `result:scout#1` (unique per sanitized
+name across runs and restarts, backed by a persisted counter that is never reset
+when old payloads are pruned). Spawn, control, and completion output show
+`Result: result:<name>#<n>` when present. `retainedResults` (default 100, range
+1-1000) prunes the oldest payloads; their refs report not found/pruned while new
+refs continue from the saved counter. If persistence fails, the run still
+completes and records a warning.
+
+After a restart, live sessions are gone, but result refs and files evidence can
+still be read from disk. To continue work in a fresh process, spawn a fresh
+subagent with a written handoff and/or `files: ["result:<name>#<n>"]`.
+
+## Context lifecycle
+
+- **Threshold retirement (default on).** When a child reaches pi's threshold
+  compaction, the extension cancels that compaction, appends a durable
+  `subagent-context-retired` entry, marks the run retired, and sends durable
+  finish/handoff guidance instead of letting compaction rewrite the session.
+  Repeated threshold attempts stay cancelled. A retired run cannot spawn or
+  control subagents (`tool_call` blocks those tools), resume is rejected with a
+  "start a fresh subagent with a handoff" hint, and UI/list output marks it
+  `retired`. Manual compaction (`/compact`) is untouched. Overflow compaction is
+  allowed so pi can recover, with a reminder/warning surfaced once. Set
+  `"contextRetirement": false` in `subagents.json` to restore the old behavior
+  (threshold compaction proceeds and runs are not retired).
+- **One-shot context bridge.** Queued retirement guidance is bridged into the
+  next request at most once if the durable message is not visible yet; the
+  bridge is cleared on settle and on failed overflow compaction. This keeps the
+  child system prompt, tool list, and preamble stable for prompt-cache
+  continuity; new guidance is always delivered as durable appended messages,
+  never as a per-request system-prompt suffix.
+- **Soft context wrap-up.** At a child `turn_end`, if reported context usage
+  (`session.getContextUsage()` or the fallback `usage.contextTokens` against the
+  model's context window) is at least ~80%, the child is once per prompt asked
+  to stop and report from what it has. Retired runs get no duplicate steer;
+  resume resets the per-prompt flag. Usage output shows `ctx:tokens/window (%)`
+  when the window is known.
+- **Prompt stability.** Prompt builders are pure and deterministic; the child
+  preamble and task prompt are built once at spawn and do not gain dynamic
+  per-request suffixes.
 
 ## Rules the extension enforces
 
 - Children cannot ask the user. They can ask the orchestrator with `ask_parent`.
 - Child tools must be a subset of the parent's active tools, minus orchestration
-  tools.
+  tools. Built-in read-only templates may activate core read-only built-ins
+  (`read`, `grep`, `find`, `ls`) even when inactive in the parent.
 - `access: "read"` cannot include `edit` or `write`.
 - Write-capable agents must run foreground. Background runs can opt into
   `bash`, but `edit`/`write` are rejected.
@@ -184,37 +286,54 @@ The built-in `worker` template may spawn `scout` and `reviewer`. A custom
   lock, because its parent can finish first. Cancelling a writer that is waiting
   for the lock removes it from the queue.
 - `fork: true` copies the parent's projected context after compaction and
-  context edits, subject to `forkMaxTokens` (default 100k). It drops system
-  messages, unpaired tool calls, and orphaned tool results, but keeps the
-  assistant text that accompanied an in-flight call. A child's own system
-  prompt is still built from its real tool set. Fresh context plus a written
-  `context` brief is cheaper and usually better.
+  context edits. The cap (`forkMaxTokens`, default 100k) is measured from the
+  kept fork messages after filtering plus the child preamble/task prompt size.
+  If over cap, older tool-result bodies are replaced with a short placeholder
+  while preserving message order, assistant text, call/result pairing, and the
+  recent tool results; the run gets a slimmed warning. If recently protected
+  context still exceeds the cap, the task fails with a clear `SpecError`. It
+  drops system messages, unpaired tool calls, and orphaned tool results, but
+  keeps the assistant text that accompanied an in-flight call. A child's own
+  system prompt is still built from its real tool set. Fresh context plus a
+  written `context` brief is cheaper and usually better.
 - A fork child's result is only ever text the child produced. If it never
   replies, the run reports `(no output)` rather than falling back to the last
-  message in the copied parent transcript. A failed resume keeps the previous
-  report rather than erasing it.
+  message in the copied parent transcript. A successful resume reports only
+  text produced during that prompt; an empty successful resume reports no
+  output. A failed resume keeps the previous report rather than erasing it.
 - Every run has a step budget (`maxTurns`, default 80), a wall-clock budget
   (`maxDurationMs`, default 15m), and a startup budget (`startupTimeoutMs`,
-  default 30s). At about 80% of a budget the child is told to stop
-  investigating and write its report; at 100% it is stopped with status
-  `limit`, `timeout`, or `failed`. Startup time is covered by the startup
-  timeout and the parent abort signal, and a late session is disposed.
+  default 30s). Config budgets are a hard ceiling: task `maxTurns` and
+  `maxDurationMs` overrides may only tighten them and still have fixed integer
+  bounds (`maxTurns` 1-500, `maxDurationMs` 1000-7200000). At about 80% of a
+  budget the child is told to stop investigating and write its report; at 100%
+  it is stopped with status `limit`, `timeout`, or `failed`. Startup time is
+  covered by the startup timeout and the parent abort signal, and a late session
+  is disposed. Turns accumulate across resumed prompts; per-prompt turn budgets
+  reset.
 - A run with no child events for `stallAfterMs` (default 2m) is marked
   `stalled` in the list, widget, and viewer. A pending question suppresses the
   stall state.
 - Completed sessions stay addressable in memory, capped by `retainedSessions`.
-  Nothing survives pi exit. Completion notifications that cannot be delivered
-  are retained and retried with backoff, including across an uncollected-session
-  eviction; a delivery failure does not discard the completion.
+  Runs with pending completion messages and uncollected background results are
+  pinned above the cap rather than losing their result; `wait`, `send`, and
+  `resume` mark a run collected, after which it is evictable (collected
+  foreground/failed runs are preferred for eviction). Completion notifications
+  that cannot be delivered are retained and retried with backoff. A delivery
+  failure does not discard the completion.
 - A completion message wakes the parent with a new turn. Runs collected by
   `subagent_control wait` do not wake it. Cancelled runs do not notify. A resume
   started from `/subagents` also reports completion.
-- `subagent_control send` on a completed run waits for the resumed run and
-  returns its final status, so failures are not silent. That resume does not
-  also send a completion message; a resume started from `/subagents` still does.
-  Sends to a running child queue at its next turn boundary.
-- Child usage is shown in the result details and UI, but it is not added to the
-  parent session's token/cost totals.
+- `subagent_control resume` on a completed run waits for the resumed run and
+  returns its final status; failures are not silent. That resume does not also
+  send a completion message; a resume started from `/subagents` still does.
+  Sends to a running child queue at its next turn boundary. Repeated
+  `stopReason: "length"` warnings are recorded at most once per run.
+- Child usage is shown in the result details and UI (including files and
+  context/window usage when available), but it is not added to the parent
+  session's token/cost totals.
+- Cascade stop: only non-success terminal states cascade to descendants. A
+  stopped descendant suppresses duplicate completion notifications.
 
 ## Model and thinking selection
 
@@ -233,7 +352,7 @@ cheap model for scouts and a stronger one for workers.
 ## UI
 
 - A small live widget above the editor shows active and recently finished runs,
-  including waiting and stalled states.
+  including waiting, stalled, and retired states.
 - `/subagents` opens a list; select a run to view its transcript.
   - `m` message a running child, answer a waiting child, or resume a completed
     one.
@@ -242,10 +361,13 @@ cheap model for scouts and a stronger one for workers.
     keys follow the injected keybinding configuration.
 - Foreground runs also stream into the tool result; expand with the normal tool
   expansion key. Reports in a parallel result share `maxCombinedChars` fairly,
-  so later tasks keep a header and a truncated report instead of disappearing.
+  so later tasks keep a header and a bounded report instead of disappearing.
+  Spawn, control, and completion text includes bounded `Files:`, `Usage:`, and
+  `Result:` lines.
 - Statuses are `queued`, `running`, `waiting`, `completed`, `failed`,
   `aborted`, `cancelled`, `timeout`, and `limit`. `limit` means the model-step
-  budget ran out; the report may be incomplete.
+  budget ran out; the report may be incomplete. Retired runs also show a
+  `retired` marker.
 
 ## Config
 
@@ -266,28 +388,33 @@ Optional user config at `~/.pi/agent/subagents.json`:
   "stallAfterMs": 120000,
   "questionTimeoutMs": 600000,
   "startupTimeoutMs": 30000,
-  "allowedModels": []
+  "allowedModels": [],
+  "contextRetirement": true,
+  "retainedResults": 100
 }
 ```
 
-Values outside the supported ranges are clamped, non-numeric values fall back
-to the default, and unknown keys are ignored. Every adjustment produces a
-warning shown once at session start, so a typo is not silent. Ranges:
-`maxConcurrent` 1-32, `maxTasksPerCall` 1-64, `maxTurns` 1-500,
-`maxDurationMs` 1000-7200000, `forkMaxTokens` 1000-2000000,
-`retainedSessions` 1-200, `maxOutputChars` 1000-1000000,
-`maxCompletionChars` 200-100000, `maxCombinedChars` 1000-2000000,
-`maxDepth` 1-4, `stallAfterMs` 10000-3600000,
-`questionTimeoutMs` 10000-3600000, `startupTimeoutMs` 1000-300000.
-`allowedModels` must be an array of strings; an empty array allows every model
-available to the parent.
+Values outside the supported ranges are clamped, non-numeric values for numeric
+keys fall back to the default, non-boolean `contextRetirement` falls back to
+`true`, and unknown keys are ignored. Every adjustment produces a warning shown
+once at session start, so a typo is not silent. Ranges: `maxConcurrent` 1-32,
+`maxTasksPerCall` 1-64, `maxTurns` 1-500, `maxDurationMs` 1000-7200000,
+`forkMaxTokens` 1000-2000000, `retainedSessions` 1-200, `maxOutputChars`
+1000-1000000, `maxCompletionChars` 200-100000, `maxCombinedChars` 1000-2000000,
+`maxDepth` 1-4, `stallAfterMs` 10000-3600000, `questionTimeoutMs` 10000-3600000,
+`startupTimeoutMs` 1000-300000, `retainedResults` 1-1000. `allowedModels` must
+be an array of strings; an empty array allows every model available to the
+parent.
 
 ## Limitations
 
 - No worktree or filesystem isolation: all children share the parent process and
   working directory. `access` and `tools` are presets, not a sandbox.
-- No disk persistence: child sessions are in-memory and die with pi. A retained
-  session can be resumed only while the parent process stays alive.
+- **Durability scope:** child sessions are in-memory and die with pi. A retained
+  session can be resumed only while the pi process stays alive. Results (JSON
+  payloads + refs) persist on disk under `~/.pi/agent/subagents/results/` and can
+  be read after eviction or restart; files evidence can also use those refs.
+  After restart, continue with a fresh spawn plus a handoff and/or files.
 - Nesting stops at `maxDepth` (default 2). A nested child cannot ask its
   immediate parent directly; questions go to the root orchestrator.
 - A waiting question holds its concurrency slot until answered or timed out.
@@ -299,6 +426,8 @@ available to the parent.
   many diagnostics can exceed it slightly.
 - Child token/cost usage is displayed but not folded into the parent session's
   totals.
+- Threshold compaction is retired rather than summarized; long-running children
+  must hand off to a fresh subagent instead of compacting in place.
 
 ## Security notes
 
@@ -310,6 +439,9 @@ available to the parent.
   the parent session trusts the project. An untrusted project does not load
   project definitions, settings, extensions, or packages.
 - Child sessions inherit the parent's project-trust decision.
+- `files` paths and result refs are validated at the trust boundary: canonical
+  paths, strict UTF-8, NUL/binary rejection, and per-file/total size limits.
+  They are read-only inputs; a failing entry rejects only its task.
 - Children load the CLI's built-in `codemode` and `tool_search` extensions, so
   inherited tool names work. MCP servers connect only when the child can reach
   MCP tools (it has `codemode`, `tool_search`, or an explicit `mcp__*` tool).
@@ -336,10 +468,11 @@ available to the parent.
   `maxConcurrent` if that happens. Each worker may use up to 256 MB.
 - In-process background runs die with the pi process. They are not durable: a
   process restart, or an OS that suspends and kills a backgrounded process,
-  loses them. Keep long jobs in the foreground.
-- A foreground child that asks a question blocks the parent's tool call. Use
-  `/subagents` to answer, or run agents that may need clarification in the
-  background.
+  loses them. Keep long jobs in the foreground. Persisted result artifacts
+  survive a restart even though live sessions do not.
+- A foreground child that asks a question no longer blocks the parent tool call:
+  spawn returns a waiting handle, the root answers with `subagent_control
+  answer`, and collects the report with `wait`. `/subagents` remains a fallback.
 
 ## Tests
 
@@ -364,4 +497,5 @@ The background completion and steering surface follows the lineage of pi's
 bundled subagent example and the HazAT/amosblomqvist interactive-subagent
 extensions. The reusable markdown definition format is compatible with pi's
 bundled example. Nothing here is copied verbatim; the in-process queue,
-budgets, fork projection, questions, and nesting are local designs.
+budgets, fork projection, questions, retirement, durable results, and nesting
+are local designs.

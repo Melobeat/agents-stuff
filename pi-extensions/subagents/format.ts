@@ -13,8 +13,9 @@ function sliceHead(text: string, maxUnits: number): string {
 }
 
 export function truncateChars(text: string, maxChars: number, label = "Output"): string {
-	const limit = Math.max(0, maxChars);
+	const limit = Math.max(0, Math.floor(maxChars));
 	if (text.length <= limit) return text;
+	if (limit === 0) return "";
 	const suffixFor = (headLength: number) =>
 		`\n\n[${label} truncated: ${text.length - headLength} characters omitted]`;
 	// The suffix grows with the omitted count, so start from the longest head that
@@ -24,7 +25,11 @@ export function truncateChars(text: string, maxChars: number, label = "Output"):
 	const head = sliceHead(text, headLength);
 	const result = `${head}${suffixFor(head.length)}`;
 	if (result.length <= limit) return result;
-	return sliceHead(text, limit);
+	// Tiny budgets cannot fit the full suffix; keep a bounded head plus an ellipsis.
+	const marker = "…";
+	if (limit === 1) return marker;
+	const shortHead = sliceHead(text, limit - 1);
+	return shortHead ? `${shortHead}${marker}` : marker;
 }
 
 export function formatTokens(count: number): string {
@@ -45,7 +50,7 @@ export function formatDuration(ms: number): string {
 	return `${hours}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
 }
 
-export function formatUsageStats(usage: UsageStats, model?: string): string {
+export function formatUsageStats(usage: UsageStats, model?: string, contextWindow?: number): string {
 	const parts: string[] = [];
 	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns === 1 ? "" : "s"}`);
 	if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
@@ -53,7 +58,13 @@ export function formatUsageStats(usage: UsageStats, model?: string): string {
 	if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
 	if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
 	if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`);
-	if (usage.contextTokens) parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
+	if (usage.contextTokens) {
+		const windowNote =
+			contextWindow && contextWindow > 0
+				? `/${formatTokens(contextWindow)} (${Math.round((usage.contextTokens / contextWindow) * 100)}%)`
+				: "";
+		parts.push(`ctx:${formatTokens(usage.contextTokens)}${windowNote}`);
+	}
 	if (model) parts.push(model);
 	return parts.join(" ");
 }

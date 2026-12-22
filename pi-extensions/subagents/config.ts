@@ -22,11 +22,15 @@ export const DEFAULT_CONFIG: Config = {
 	startupTimeoutMs: 30_000,
 	// Empty means every model available to the parent is allowed.
 	allowedModels: [],
+	contextRetirement: true,
+	retainedResults: 100,
 };
+
+type NumericConfigKey = Exclude<keyof Config, "allowedModels" | "contextRetirement">;
 
 /** Hard bounds applied to numeric values read from subagents.json. */
 export const CONFIG_BOUNDS: Record<
-	Exclude<keyof Config, "allowedModels">,
+	NumericConfigKey,
 	{ min: number; max: number }
 > = {
 	maxConcurrent: { min: 1, max: 32 },
@@ -42,6 +46,7 @@ export const CONFIG_BOUNDS: Record<
 	stallAfterMs: { min: 10_000, max: 3_600_000 },
 	questionTimeoutMs: { min: 10_000, max: 3_600_000 },
 	startupTimeoutMs: { min: 1_000, max: 300_000 },
+	retainedResults: { min: 1, max: 1_000 },
 };
 
 export const CONFIG_PATH = path.join(getAgentDir(), "subagents.json");
@@ -51,7 +56,7 @@ export interface ConfigLoad {
 	warnings: string[];
 }
 
-function readNumber(key: Exclude<keyof Config, "allowedModels">, raw: unknown, warnings: string[]): number {
+function readNumber(key: NumericConfigKey, raw: unknown, warnings: string[]): number {
 	const fallback = DEFAULT_CONFIG[key];
 	if (raw === undefined) return fallback;
 	const { min, max } = CONFIG_BOUNDS[key];
@@ -67,6 +72,16 @@ function readNumber(key: Exclude<keyof Config, "allowedModels">, raw: unknown, w
 		warnings.push(`subagents.json: ${key} ${raw} ${reason}; using ${clamped}.`);
 	}
 	return clamped;
+}
+
+function readBoolean(key: "contextRetirement", raw: unknown, warnings: string[]): boolean {
+	const fallback = DEFAULT_CONFIG[key];
+	if (raw === undefined) return fallback;
+	if (typeof raw !== "boolean") {
+		warnings.push(`subagents.json: ${key} must be a boolean; using ${fallback}.`);
+		return fallback;
+	}
+	return raw;
 }
 
 function readAllowedModels(raw: unknown, warnings: string[]): string[] {
@@ -110,6 +125,8 @@ export function loadConfigWithWarnings(configPath: string = CONFIG_PATH): Config
 	for (const key of Object.keys(DEFAULT_CONFIG) as Array<keyof Config>) {
 		if (key === "allowedModels") {
 			config.allowedModels = readAllowedModels(r[key], warnings);
+		} else if (key === "contextRetirement") {
+			config.contextRetirement = readBoolean(key, r[key], warnings);
 		} else {
 			config[key] = readNumber(key, r[key], warnings);
 		}

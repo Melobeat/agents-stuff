@@ -60,6 +60,20 @@ Look for the failure mode the main agent may be rationalizing away.
 Stay read-only. Be concrete: name the evidence, the risk, and the cheapest test that would settle it.
 Do not rewrite the plan unless asked. Return the strongest counterargument and any decision the parent should not make without evidence.`,
 	},
+	lead: {
+		name: "lead",
+		label: "Lead",
+		description: "Orchestrator that delegates bounded scopes and integrates results.",
+		access: "write",
+		// Omitted tools means every parent tool. A lead runs foreground and
+		// coordinates specialists instead of doing every bounded scope itself.
+		spawnAgents: ["scout", "worker", "reviewer", "oracle"],
+		source: "template",
+		role: `You are a lead orchestrator. Split the work into bounded, non-overlapping scopes and delegate them to the right specialist.
+Run independent scopes in parallel and dependent scopes after their prerequisites.
+Keep architecture, direction, review, integration, and acceptance for yourself. Treat review findings as evidence to evaluate, not automatic implementation requests.
+Verify the integrated result before finishing, and report what was delegated, what changed, and what remains uncertain.`,
+	},
 };
 
 export const DEFAULT_ROLE = `You are a focused general-purpose subagent. Complete the delegated task, stay within its scope, and return the evidence the parent needs to decide what to do next.`;
@@ -68,6 +82,19 @@ export function buildRole(spec: TaskSpec, preset: AgentPreset | undefined): stri
 	const parts = [preset?.role, spec.role?.trim()].filter((part): part is string => Boolean(part && part.trim()));
 	return parts.length > 0 ? parts.join("\n\n") : DEFAULT_ROLE;
 }
+
+/**
+ * Shared delegation contract. Prompt-cache invariant (C6): keep this and the rest
+ * of the preamble stable for the lifetime of a child session; do not append
+ * per-request suffixes. All builders here are pure functions of run state.
+ */
+export const DELEGATION_CONTRACT = `Delegation contract:
+- One executor per unresolved scope. After delegating a scope, stop executing, inspecting, or analyzing it locally; do not assign overlapping scopes.
+- Run independent tasks in parallel; start dependent tasks after their prerequisites.
+- The lead retains architecture, direction, review, integration, and acceptance.
+- Treat review findings as evidence to evaluate, not automatic implementation requests.
+- When progress depends only on child completion, end your turn and rely on delivery; do not poll list or wait in a loop.
+- Briefs state goal, scope, relevant paths/symbols, constraints, and return format. Use \`files\` for explicit evidence (paths or \`result:<name>#<n>\` refs) instead of pasting large content into \`context\`. Forking copies context and costs tokens; prefer a written brief. Discover definitions with \`subagent_control({ action: "agents" })\`.`;
 
 export function buildPreamble(summary: RunSummary, role: string, spawnAllowlist: readonly string[] = []): string {
 	const forkNote = summary.fork
@@ -83,7 +110,7 @@ export function buildPreamble(summary: RunSummary, role: string, spawnAllowlist:
 	const questionNote = `\nIf you are blocked by a decision only the orchestrator can make, call \`ask_parent\` with one concrete question. Your run pauses until it answers; do not ask about work you can resolve yourself.`;
 	const nestingNote =
 		spawnAllowlist.length > 0
-			? `\nYou may delegate bounded work with \`subagent\`. Allowed agents: ${spawnAllowlist.join(", ")}. Use \`subagent_control\` to wait, send, cancel, or list your own children. Do not delegate the whole task or work you should do yourself.`
+			? `\nYou may delegate bounded work with \`subagent\`. Allowed agents: ${spawnAllowlist.join(", ")}. Use \`subagent_control\` to wait, send, resume, cancel, list, or read results for your own direct children. Do not delegate the whole task or work you should do yourself.\n\n${DELEGATION_CONTRACT}`
 			: `\nDo not spawn subagents.`;
 
 	const depth = summary.depth ? ` depth="${summary.depth}"` : "";
@@ -109,8 +136,9 @@ function escapeXml(value: string): string {
 	return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-export function buildTaskPrompt(task: string, context: string): string {
-	return `<task>
+export function buildTaskPrompt(task: string, context: string, filesBlock?: string): string {
+	const files = filesBlock?.trim();
+	return `${files ? `${files}\n\n` : ""}<task>
 ${task.trim()}
 </task>
 
@@ -129,9 +157,11 @@ Use subagents proactively when:
 - a task would flood this conversation with search results, logs, or file contents;
 - a fresh-eyes review or second opinion would reduce the risk of a decision.
 Do not delegate trivial work, tightly coupled edits, decisions that need the user, or tasks whose output you would immediately discard.
-For each task, write a self-contained brief in \`context\`: goal, scope, relevant paths, constraints, and what to return. A subagent does not inherit this conversation unless you set \`fork: true\`.
-Templates: \`scout\` (read-only recon), \`worker\` (write), \`reviewer\` (read-only review), \`oracle\` (second opinion). Named agent definitions from \`~/.pi/agent/agents\` and trusted \`.pi/agents\` override templates with the same name.
-Foreground subagents block and return their results. Background subagents return a handle; use \`subagent_control\` with \`wait\`, \`send\`, \`cancel\`, \`list\`, \`answer\`, or \`agents\`.
-A subagent can ask the orchestrator a blocking question with \`ask_parent\`; answer it with \`subagent_control({ action: "answer", id, message })\`.
+For each task, write a self-contained brief in \`context\`: goal, scope, relevant paths/symbols, constraints, and what to return. A subagent does not inherit this conversation unless you set \`fork: true\`. Use the optional \`files\` field for explicit evidence paths (relative to cwd) or \`result:<name>#<n>\` refs instead of pasting large content into \`context\`; files are embedded complete or rejected. Forking costs tokens; prefer a written brief.
+Templates: \`scout\` (read-only recon), \`worker\` (write), \`reviewer\` (read-only review), \`oracle\` (second opinion), \`lead\` (write orchestrator). Named agent definitions from \`~/.pi/agent/agents\` and trusted \`.pi/agents\` override templates with the same name; discover them with \`subagent_control({ action: "agents" })\`.
+Foreground subagents block and return their results. If a foreground child asks a question, spawn returns a waiting handle instead: answer with \`subagent_control({ action: "answer", id, message })\`, then \`subagent_control({ action: "wait", id })\` for the report (or use \`/subagents\` as fallback). Background subagents return a handle; use \`subagent_control\` with \`wait\`, \`send\`, \`resume\`, \`cancel\`, \`list\`, \`answer\`, \`agents\`, or \`result\`.
+\`send\` steers a running child or answers a pending question; use \`resume\` to continue a completed child session, and \`result\` to page a durable \`result:<name>#<n>\` artifact.
+A child can ask the orchestrator a blocking question with \`ask_parent\`; answer it with \`subagent_control({ action: "answer", id, message })\`.
 Nesting is opt-in per definition: a child may spawn only the agents listed in its \`agents\` frontmatter and only below \`maxDepth\`. Write-capable agents must run foreground. Background runs are read-only unless \`bash\` is explicitly listed in \`tools\`.
+${DELEGATION_CONTRACT}
 The parent is responsible for synthesis and final decisions. A subagent cannot ask the user.`;

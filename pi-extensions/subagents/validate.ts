@@ -24,18 +24,25 @@ export const TASK_LIMIT_BOUNDS = {
 	maxDurationMs: { min: 1_000, max: 7_200_000 },
 } as const;
 
-function checkLimit(name: keyof typeof TASK_LIMIT_BOUNDS, value: number | undefined, fallback: number): number {
+function checkLimit(
+	name: keyof typeof TASK_LIMIT_BOUNDS,
+	value: number | undefined,
+	fallback: number,
+): number {
 	if (value === undefined) return fallback;
 	const { min, max } = TASK_LIMIT_BOUNDS[name];
-	if (!Number.isInteger(value) || value < min || value > max) {
-		throw new SpecError(`${name} must be an integer between ${min} and ${max}.`);
+	const ceiling = Math.min(fallback, max);
+	if (!Number.isInteger(value) || value < min || value > ceiling) {
+		throw new SpecError(
+			`${name} must be an integer between ${min} and ${ceiling} (the configured budget).`,
+		);
 	}
 	return value;
 }
 
 /**
  * Resolve the model-step and wall-clock budget for one run.
- * A task may tighten or raise the configured budget within fixed bounds.
+ * Config budgets are a hard ceiling; a task may only tighten them.
  */
 export function resolveLimits(
 	spec: Pick<TaskSpec, "maxTurns" | "maxDurationMs">,
@@ -64,6 +71,10 @@ export function resolveTools(
 	const access: Access = spec.access ?? preset?.access ?? "read";
 	const orchestration = new Set(["subagent", "subagent_control", "ask_parent"]);
 	const parentSet = new Set(parentTools.filter((tool) => !orchestration.has(tool)));
+	// Built-in read-only templates can activate pi's core read-only built-ins even
+	// when the parent session has them inactive (verified against pi 1.11).
+	const templateReadOnly =
+		spec.tools === undefined && preset?.source === "template" && access === "read";
 
 	let tools: string[];
 	if (spec.tools !== undefined) {
@@ -76,11 +87,21 @@ export function resolveTools(
 		];
 	} else if (preset?.tools !== undefined) {
 		// A definition's explicit list is authoritative. An empty list means no
-		// tools; an omitted list means all tools. `access` still controls whether
-		// writes are allowed and whether the run is serialized.
-		tools = preset.tools.filter((tool) => parentSet.has(tool));
+		// tools; an omitted list means all tools. Custom definitions must stay a
+		// subset of the parent's active tools; built-in read-only templates may
+		// activate the core read-only built-ins.
+		if (templateReadOnly) {
+			tools = preset.tools.filter(
+				(tool) =>
+					parentSet.has(tool) || (READ_TOOLS as readonly string[]).includes(tool),
+			);
+		} else if (preset.source === "template") {
+			tools = preset.tools.filter((tool) => parentSet.has(tool));
+		} else {
+			tools = [...preset.tools];
+		}
 	} else if (access === "read") {
-		tools = READ_TOOLS.filter((tool) => parentSet.has(tool));
+		tools = READ_TOOLS.filter((tool) => parentSet.has(tool) || templateReadOnly);
 	} else {
 		tools = [...parentSet];
 	}
@@ -101,7 +122,11 @@ export function resolveTools(
 			"Subagents cannot request orchestration tools explicitly; nesting is granted by an agent definition's agents list.",
 		);
 	}
-	const missing = tools.filter((tool) => !parentSet.has(tool));
+	const missing = tools.filter(
+		(tool) =>
+			!parentSet.has(tool) &&
+			!(templateReadOnly && (READ_TOOLS as readonly string[]).includes(tool)),
+	);
 	if (missing.length > 0) {
 		throw new SpecError(
 			`These tools are not active in the parent session: ${missing.join(", ")}. Active: ${[...parentSet].sort().join(", ")}. Omit tools to inherit them.`,

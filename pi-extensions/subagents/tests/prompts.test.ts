@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	DELEGATION_CONTRACT,
 	READ_TOOLS,
 	SUBAGENT_POLICY,
 	TEMPLATES,
@@ -88,4 +89,47 @@ test("policy points at the tool, templates, and control surface", () => {
 	assert.match(SUBAGENT_POLICY, /scout/);
 	assert.match(SUBAGENT_POLICY, /subagent_control/);
 	assert.match(SUBAGENT_POLICY, /Background/);
+});
+
+test("templates include lead with a write orchestrator profile", () => {
+	assert.equal(TEMPLATES.lead.access, "write");
+	assert.equal(TEMPLATES.lead.tools, undefined);
+	assert.deepEqual(TEMPLATES.lead.spawnAgents, ["scout", "worker", "reviewer", "oracle"]);
+	assert.match(TEMPLATES.lead.role, /orchestrat/i);
+});
+
+test("policy and nested preamble share the delegation contract clauses", () => {
+	for (const pattern of [
+		/One executor per unresolved scope/,
+		/stop executing, inspecting, or analyzing it locally/,
+		/independent tasks in parallel/,
+		/architecture, direction, review, integration, and acceptance/,
+		/findings as evidence/,
+		/end your turn and rely on delivery/,
+		/do not poll/,
+		/return format/,
+		/fork/i,
+		/subagent_control\(\{ action: "agents" \}\)/,
+	]) {
+		assert.match(DELEGATION_CONTRACT, pattern);
+		assert.match(SUBAGENT_POLICY, pattern);
+	}
+	assert.match(SUBAGENT_POLICY, /resume/);
+	assert.match(SUBAGENT_POLICY, /waiting handle/);
+	assert.match(SUBAGENT_POLICY, /files/);
+	const nested = buildPreamble(summary({ template: "lead", agent: undefined }), "Role.", ["scout", "worker"]);
+	assert.ok(nested.includes(DELEGATION_CONTRACT));
+	assert.match(nested, /One executor per unresolved scope/);
+	assert.match(nested, /resume/);
+});
+
+test("prompt builders are deterministic and stable for identical inputs", () => {
+	const base = summary();
+	assert.equal(buildPreamble(base, "Do it."), buildPreamble({ ...base }, "Do it."));
+	assert.equal(buildPreamble(base, "Do it.", ["scout"]), buildPreamble({ ...base }, "Do it.", ["scout"]));
+	assert.equal(buildTaskPrompt("Task", "Context"), buildTaskPrompt("Task", "Context"));
+	assert.equal(
+		buildTaskPrompt("Task", "Context", "<files>\n</files>"),
+		buildTaskPrompt("Task", "Context", "<files>\n</files>"),
+	);
 });

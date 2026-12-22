@@ -43,11 +43,12 @@ function statusLine(summary: RunSummary, theme: Theme): string {
 	if (summary.thinking) parts.push(theme.fg("dim", `thinking:${summary.thinking}`));
 	if (summary.fork) parts.push(theme.fg("dim", "fork"));
 	if (summary.stalled) parts.push(theme.fg("warning", "stalled"));
+	if (summary.retired) parts.push(theme.fg("warning", "retired"));
 	return parts.join(" ");
 }
 
 function usageLine(summary: RunSummary): string {
-	return formatUsageStats(summary.usage, summary.model);
+	return formatUsageStats(summary.usage, summary.model, summary.contextWindow);
 }
 
 function renderItems(items: ReturnType<typeof getDisplayItems>, theme: Theme, limit?: number): string {
@@ -427,7 +428,14 @@ export class RunViewer implements Component {
 			truncateToWidth(
 				[
 					hint(scrollKeys, "scroll"),
-					hint("m", s.status === "waiting" ? "answer" : "message"),
+					hint(
+						"m",
+						s.status === "waiting"
+							? "answer"
+							: s.status === "running" || s.status === "queued"
+								? "send"
+								: "resume",
+					),
 					hint("x", "stop"),
 					hint(this.keyLabel("tui.select.cancel"), "close"),
 				].join(th.fg("dim", " · ")),

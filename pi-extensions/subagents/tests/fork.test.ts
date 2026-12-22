@@ -3,7 +3,7 @@ import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { buildForkMessages, appendForkMessages } from "../fork.ts";
+import { buildForkMessages, appendForkMessages, estimateMessageTokens, slimForkMessages } from "../fork.ts";
 
 const usage: Usage = {
 	input: 0,
@@ -141,4 +141,58 @@ test("fork drops only the in-flight tool call and keeps the assistant's text", (
 	assert.equal(fork.length, 2);
 	const retained = fork[1] as AssistantMessage;
 	assert.deepEqual(retained.content, [{ type: "text", text: "I will inspect one more file." }]);
+});
+
+test("estimateMessageTokens counts messages, not discarded parent system prompts", () => {
+	const kept = [user("hi"), assistant([{ type: "text", text: "hello" }])] as AgentMessage[];
+	assert.ok(estimateMessageTokens(kept) < estimateMessageTokens([{ role: "system", content: "x".repeat(10_000), timestamp: 1 }, ...kept] as AgentMessage[]));
+});
+
+test("slimForkMessages replaces old tool results while preserving recent ones and pairing", () => {
+	const messages = [
+		user("start"),
+		toolCall("c1"),
+		{ ...toolResult("c1"), content: [{ type: "text", text: "old ".repeat(2000) }] },
+		toolCall("c2"),
+		{ ...toolResult("c2"), content: [{ type: "text", text: "old ".repeat(2000) }] },
+		toolCall("c3"),
+		toolResult("c3"),
+		toolCall("c4"),
+		toolResult("c4"),
+		assistant([{ type: "text", text: "final answer" }]),
+	] as AgentMessage[];
+	const before = estimateMessageTokens(messages);
+	const slimmed = slimForkMessages(messages, 200);
+	assert.equal(slimmed.slimmed, 2);
+	assert.equal(slimmed.changed, true);
+	assert.ok(estimateMessageTokens(slimmed.messages) < before);
+	assert.equal(slimmed.messages.length, messages.length);
+	// Recent results are intact, old ones carry a bounded placeholder.
+	assert.deepEqual((slimmed.messages[6] as any).content, (messages[6] as any).content);
+	assert.deepEqual((slimmed.messages[8] as any).content, (messages[8] as any).content);
+	assert.match((slimmed.messages[2] as any).content[0].text, /omitted/);
+	const callIds = new Set(
+		slimmed.messages
+			.filter((message) => message.role === "assistant")
+			.flatMap((message: any) => message.content.filter((part: any) => part.type === "toolCall").map((part: any) => part.id)),
+	);
+	for (const message of slimmed.messages) {
+		if (message.role === "toolResult") assert.ok(callIds.has(message.toolCallId));
+	}
+	const last = slimmed.messages[slimmed.messages.length - 1] as any;
+	assert.equal(last.content[0].text, "final answer");
+});
+
+test("slimForkMessages can slim an older result while keeping the only recent result", () => {
+	const messages = [
+		user("start"),
+		toolCall("c1"),
+		{ ...toolResult("c1"), content: [{ type: "text", text: "old ".repeat(2000) }] },
+		toolCall("c2"),
+		toolResult("c2"),
+	] as AgentMessage[];
+	const slimmed = slimForkMessages(messages, 100);
+	assert.equal(slimmed.slimmed, 1);
+	assert.match((slimmed.messages[2] as any).content[0].text, /omitted/);
+	assert.deepEqual((slimmed.messages[4] as any).content, (messages[4] as any).content);
 });

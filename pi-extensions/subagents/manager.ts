@@ -21,9 +21,11 @@ import {
 	statusIcon,
 	truncateChars,
 } from "./format.ts";
-import { buildForkMessages } from "./fork.ts";
+import { buildForkMessages, estimateMessageTokens, estimateTokens, slimForkMessages } from "./fork.ts";
+import { prepareFiles, renderFilesBlock } from "./evidence.ts";
 import { modelRef, resolveTaskModel } from "./models.ts";
 import { TEMPLATES, buildPreamble, buildRole, buildTaskPrompt } from "./prompts.ts";
+import { ResultStore, resultText } from "./results.ts";
 import { SpecError, checkForkCap, isWriter, resolveLimits, resolveTools, validateSpec } from "./validate.ts";
 import type {
 	Config,
@@ -109,6 +111,15 @@ function isFailure(run: Run): boolean {
 	);
 }
 
+function dropWaitingWaiters(run: Run): void {
+	run.waitingWaiters?.splice(0);
+}
+
+function notifyWaitingWaiters(run: Run): void {
+	const waiters = run.waitingWaiters?.splice(0) ?? [];
+	for (const waiter of waiters) waiter();
+}
+
 function messageText(message: AssistantMessage): string {
 	const parts: string[] = [];
 	for (const part of message.content) {
@@ -137,20 +148,6 @@ function cloneSummary(run: Run): RunSummary {
 	};
 }
 
-function estimateContextTokens(ctx: ExtensionContext): number {
-	const usage = ctx.getContextUsage();
-	if (typeof usage?.tokens === "number" && usage.tokens > 0) return usage.tokens;
-	try {
-		let chars = 0;
-		for (const message of ctx.sessionManager.buildSessionProjection().messages) {
-			chars += JSON.stringify(message).length;
-		}
-		return Math.ceil(chars / 4);
-	} catch {
-		return 0;
-	}
-}
-
 export class SubagentManager {
 	private readonly runs = new Map<string, Run>();
 	private readonly queue: Run[] = [];
@@ -172,15 +169,21 @@ export class SubagentManager {
 	private readonly pi: ExtensionAPI;
 	private readonly config: Config;
 	private readonly createSession: (run: Run) => Promise<AgentSession>;
+	private readonly resultStore: ResultStore;
 
 	constructor(
 		pi: ExtensionAPI,
 		config: Config = loadConfig(),
 		createSession?: (run: Run) => Promise<AgentSession>,
+		resultStore?: ResultStore | string,
 	) {
 		this.pi = pi;
 		this.config = config;
 		this.createSession = createSession ?? ((run) => createChildSession(run, this));
+		this.resultStore =
+			typeof resultStore === "string"
+				? new ResultStore(resultStore)
+				: (resultStore ?? new ResultStore());
 		this.startStallTimer();
 	}
 
@@ -228,6 +231,7 @@ export class SubagentManager {
 			startWaiter?.(false);
 			if (run.timer) clearTimeout(run.timer);
 			if (run.softTimer) clearTimeout(run.softTimer);
+			dropWaitingWaiters(run);
 			this.rejectQuestion(run, new Error("Subagent manager disposed."));
 			const startupReject = run.startupReject;
 			run.startupReject = undefined;
@@ -273,6 +277,12 @@ export class SubagentManager {
 
 	getRun(id: string): Run | undefined {
 		return this.runs.get(id);
+	}
+
+	/** Root wait/list-all sees only root tasks; nested callers see their direct children. */
+	private directChildren(callerRun?: Run): Run[] {
+		if (callerRun) return this.listRuns(callerRun);
+		return this.listRuns().filter((run) => run.summary.depth === 1);
 	}
 
 	listRuns(callerRun?: Run): Run[] {
@@ -337,8 +347,10 @@ export class SubagentManager {
 		// Failed builds never reach completeRun, so trim retained runs here too.
 		this.retainRuns();
 
+		let acceptingUpdates = true;
 		const update = onUpdate
 			? () => {
+					if (!acceptingUpdates) return;
 					onUpdate({
 						content: [{ type: "text", text: this.renderSpawnContent(runs, true) }],
 						details: this.details(runs, false),
@@ -353,13 +365,27 @@ export class SubagentManager {
 		for (const run of background) {
 			void this.startRun(run, undefined, undefined);
 		}
+		let returnedWaiting = false;
 		if (foregroundPromises.length > 0) {
-			await Promise.all(foregroundPromises);
+			const allDone = Promise.all(foregroundPromises).then(() => undefined);
+			const waiter = this.waitForAnyWaiting(foreground);
+			const waitingRun = await Promise.race([allDone, waiter.promise]);
+			waiter.cleanup();
+			if (waitingRun) {
+				returnedWaiting = true;
+				acceptingUpdates = false;
+				for (const run of foreground) {
+					if (!run.done && isActive(run)) run.notifyOnComplete = true;
+				}
+				// Sibling foreground runs keep running under the manager; their
+				// completion is collectable by wait or delivered as a notification.
+				void allDone.catch(() => {});
+			}
 		}
 
 		const isError = runs.some(isFailure);
 		return {
-			content: [{ type: "text", text: this.renderSpawnContent(runs, false) }],
+			content: [{ type: "text", text: this.renderSpawnContent(runs, returnedWaiting) }],
 			details: this.details(runs, isError),
 			isError,
 		};
@@ -410,7 +436,7 @@ export class SubagentManager {
 		if (params.action === "wait") {
 			const targets = params.id
 				? [this.requireRun(params.id, callerRun)]
-				: this.listRuns(callerRun).filter(isActive);
+				: this.directChildren(callerRun).filter(isActive);
 			if (targets.length === 0) {
 				return {
 					content: [{ type: "text", text: "No active subagents to wait for." }],
@@ -419,6 +445,7 @@ export class SubagentManager {
 				};
 			}
 			const waited = await Promise.all(targets.map((run) => this.waitForRun(run, signal)));
+			this.retainRuns();
 			const aborted = waited.some((result) => result === "aborted");
 			const isError = targets.some(isFailure);
 			return {
@@ -444,6 +471,76 @@ export class SubagentManager {
 			return {
 				content: [{ type: "text", text: result.text }],
 				details: { action: "send", runs: [cloneSummary(run)], isError: result.isError },
+				isError: result.isError,
+			};
+		}
+
+		if (params.action === "result") {
+			const { artifact, liveRun } = this.resolveResult(params, callerRun);
+			const full = resultText(artifact);
+			const offset = this.normalizePageNumber(params.offset, "offset", 0, 0, 10_000_000);
+			const maxChars = this.normalizePageNumber(
+				params.maxChars,
+				"maxChars",
+				Math.min(8_000, this.config.maxOutputChars ?? 8_000),
+				1,
+				200_000,
+			);
+			const start = Math.min(offset, full.length);
+			const end = Math.min(full.length, start + maxChars);
+			const nextOffset = end < full.length ? end : undefined;
+			let text: string;
+			if (start >= full.length && full.length > 0) {
+				text = `[Offset ${start} is past the end of ${artifact.ref} (${full.length} characters).]`;
+			} else if (nextOffset !== undefined) {
+				text =
+					`${full.slice(start, end)}\n\n` +
+					`[Result ${artifact.ref}: showing characters ${start}-${end} of ${full.length}; next offset: ${nextOffset}]`;
+			} else {
+				text = full.slice(start, end) || "(no output)";
+			}
+			return {
+				content: [{ type: "text", text }],
+				details: {
+					action: "result",
+					runs: liveRun ? [cloneSummary(liveRun)] : [],
+					isError: false,
+					result: {
+						ref: artifact.ref,
+						offset: start,
+						totalChars: full.length,
+						nextOffset,
+						truncated: nextOffset !== undefined,
+					},
+				},
+				isError: false,
+			};
+		}
+
+		if (params.action === "resume") {
+			const run = this.requireRun(params.id, callerRun);
+			const message = params.message?.trim();
+			if (!message) throw new Error("resume requires a non-empty message.");
+			if (isActive(run) || run.summary.status === "queued") {
+				throw new Error(
+					`Subagent ${run.summary.name} [${run.summary.id}] is ${run.summary.status}; use subagent_control({ action: "send", id: "${run.summary.id}", message }) to steer or answer it.`,
+				);
+			}
+			if (!run.done) {
+				throw new Error(
+					`Subagent ${run.summary.name} [${run.summary.id}] is still active; use subagent_control({ action: "send", id: "${run.summary.id}", message }) to steer or answer it.`,
+				);
+			}
+			if (run.retired || run.summary.retired) {
+				throw new Error(
+					`Subagent ${run.summary.name} [${run.summary.id}] is retired after context compaction. Start a fresh subagent with a handoff instead.`,
+				);
+			}
+			const result = await this.resumeCompleted(run, message);
+			this.retainRuns();
+			return {
+				content: [{ type: "text", text: result.text }],
+				details: { action: "resume", runs: [cloneSummary(run)], isError: result.isError },
 				isError: result.isError,
 			};
 		}
@@ -513,6 +610,114 @@ export class SubagentManager {
 		};
 	}
 
+	private waitForAnyWaiting(runs: Run[]): {
+		promise: Promise<Run | undefined>;
+		cleanup: () => void;
+	} {
+		let cleanup = () => {};
+		const promise = new Promise<Run | undefined>((resolve) => {
+			let settled = false;
+			const listeners: Array<{ run: Run; fn: () => void }> = [];
+			const finish = (run?: Run) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(run);
+			};
+			cleanup = () => {
+				for (const { run, fn } of listeners) {
+					const list = run.waitingWaiters;
+					if (!list) continue;
+					const index = list.indexOf(fn);
+					if (index >= 0) list.splice(index, 1);
+				}
+				listeners.length = 0;
+			};
+			let alreadyWaiting: Run | undefined;
+			for (const run of runs) {
+				if (run.done) continue;
+				if (run.summary.status === "waiting") {
+					alreadyWaiting = run;
+					break;
+				}
+				const fn = () => {
+					if (!run.done && run.summary.status === "waiting") finish(run);
+				};
+				if (!run.waitingWaiters) run.waitingWaiters = [];
+				run.waitingWaiters.push(fn);
+				listeners.push({ run, fn });
+			}
+			if (alreadyWaiting) finish(alreadyWaiting);
+		});
+		return { promise, cleanup };
+	}
+
+	private normalizePageNumber(
+		value: unknown,
+		name: string,
+		fallback: number,
+		min: number,
+		max: number,
+	): number {
+		if (value === undefined) return fallback;
+		if (typeof value !== "number" || !Number.isFinite(value)) {
+			throw new Error(`${name} must be a finite integer.`);
+		}
+		return Math.min(max, Math.max(min, Math.floor(value)));
+	}
+
+	private resolveResult(
+		params: ControlParams,
+		callerRun?: Run,
+	): { artifact: import("./results.ts").ResultArtifact; liveRun?: Run } {
+		const ref = params.ref?.trim();
+		if (ref) {
+			const artifact = this.resultStore.readByRef(ref);
+			if (callerRun && artifact.parentRunId !== callerRun.summary.id) {
+				throw new Error(
+					`Result ${artifact.ref} is not for a direct child of ${callerRun.summary.name}.`,
+				);
+			}
+			const liveRun = this.runs.get(artifact.runId);
+			return {
+				artifact,
+				liveRun:
+					liveRun && (!callerRun || liveRun.parentRunId === callerRun.summary.id)
+						? liveRun
+						: undefined,
+			};
+		}
+		if (!params.id) throw new Error("result requires a ref or id.");
+		const live = this.runs.get(params.id);
+		if (live && callerRun && live.parentRunId !== callerRun.summary.id) {
+			throw new Error(`Subagent ${params.id} is not a direct child of ${callerRun.summary.name}.`);
+		}
+		let artifact: import("./results.ts").ResultArtifact | undefined;
+		if (live?.summary.resultRef) {
+			try {
+				artifact = this.resultStore.readByRef(live.summary.resultRef);
+			} catch {
+				artifact = undefined;
+			}
+		}
+		if (!artifact && live) {
+			try {
+				artifact = this.resultStore.readByRunId(params.id);
+			} catch {
+				throw new Error(`Subagent ${live.summary.name} [${params.id}] has no stored result yet.`);
+			}
+		}
+		if (!artifact) {
+			artifact = this.resultStore.readByRunId(params.id);
+			if (callerRun && artifact.parentRunId !== callerRun.summary.id) {
+				throw new Error(
+					`Result ${artifact.ref} is not for a direct child of ${callerRun.summary.name}.`,
+				);
+			}
+		}
+		return { artifact, liveRun: live };
+	}
+
 	private spawnError(message: string, runs: Run[]): AgentToolResult<SubagentDetails> {
 		return {
 			content: [{ type: "text", text: message }],
@@ -545,15 +750,8 @@ export class SubagentManager {
 		const model = resolveTaskModel(ctx, spec.model ?? preset?.model, this.config.allowedModels ?? []);
 		const thinking = spec.thinking ?? preset?.thinking;
 		const spawnAllowlist = depth < (this.config.maxDepth ?? 2) ? [...(preset?.spawnAgents ?? [])] : [];
-
-		let forkMessages: AgentMessage[] = [];
-		if (spec.fork) {
-			const tokens = estimateContextTokens(ctx);
-			checkForkCap(tokens, this.config.forkMaxTokens);
-			forkMessages = buildForkMessages(ctx.sessionManager.buildSessionProjection().messages);
-		}
-
 		const role = buildRole(spec, preset);
+		const preparedFiles = prepareFiles(ctx.cwd, spec.files, this.resultStore);
 		const summary: RunSummary = {
 			id: makeId(),
 			name: sanitizeName(spec.name, preset?.name ?? "agent"),
@@ -591,7 +789,7 @@ export class SubagentManager {
 			model,
 			thinkingLevel: thinking,
 			scopedModels: [...(ctx.scopedModels ?? [])],
-			forkMessages,
+			forkMessages: [],
 			limits: resolveLimits(spec, this.config),
 			done: false,
 			waiters: [],
@@ -601,8 +799,30 @@ export class SubagentManager {
 			parentRunId: parentRun?.summary.id,
 			spawnAllowlist,
 		};
+		const contextWindow = model?.contextWindow ?? ctx.model?.contextWindow;
+		if (contextWindow) summary.contextWindow = contextWindow;
 		run.preamble = buildPreamble(summary, summary.role, spawnAllowlist);
-		run.taskPrompt = buildTaskPrompt(summary.task, summary.context);
+		const filesBlock = preparedFiles.length > 0 ? renderFilesBlock(preparedFiles) : undefined;
+		run.taskPrompt = buildTaskPrompt(summary.task, summary.context, filesBlock);
+
+		if (spec.fork) {
+			let forkMessages = buildForkMessages(ctx.sessionManager.buildSessionProjection().messages);
+			const promptTokens = estimateTokens(run.preamble) + estimateTokens(run.taskPrompt);
+			const cap = this.config.forkMaxTokens;
+			let totalTokens = promptTokens + estimateMessageTokens(forkMessages);
+			if (totalTokens > cap) {
+				const slimmed = slimForkMessages(forkMessages, Math.max(0, cap - promptTokens));
+				if (slimmed.slimmed > 0) {
+					forkMessages = slimmed.messages;
+					summary.warnings.push(
+						`Fork context was slimmed: ${slimmed.slimmed} older tool result${slimmed.slimmed === 1 ? "" : "s"} replaced to fit forkMaxTokens.`,
+					);
+					totalTokens = promptTokens + estimateMessageTokens(forkMessages);
+				}
+			}
+			checkForkCap(totalTokens, cap);
+			run.forkMessages = forkMessages;
+		}
 		return run;
 	}
 
@@ -788,7 +1008,6 @@ export class SubagentManager {
 
 	private async resumeRun(run: Run, message: string): Promise<void> {
 		run.done = false;
-		run.collected = false;
 		run.abortReason = undefined;
 		run.abortMessage = undefined;
 		this.pendingCompletions.delete(run.summary.id);
@@ -829,6 +1048,8 @@ export class SubagentManager {
 
 	private resetTurn(run: Run): void {
 		run.lastAssistant = undefined;
+		// Each prompt reports only text produced during that prompt.
+		run.summary.output = undefined;
 		run.turnStartedAt = Date.now();
 		run.turnCount = 0;
 		run.wrapUpRequested = false;
@@ -859,7 +1080,8 @@ export class SubagentManager {
 			this.completeRun(run, "failed", "Child produced no assistant response.");
 		} else {
 			if (last.stopReason === "length") {
-				run.summary.warnings.push("Child stopped at its output limit; the result may be incomplete.");
+				const warning = "Child stopped at its output limit; the result may be incomplete.";
+				if (!run.summary.warnings.includes(warning)) run.summary.warnings.push(warning);
 			}
 			this.completeRun(run, "completed");
 		}
@@ -879,6 +1101,8 @@ export class SubagentManager {
 				addUsage(run.summary.usage, message);
 				run.summary.output = messageText(message) || run.summary.output;
 				run.summary.model = message.model || run.summary.model;
+				const contextWindow = run.session?.model?.contextWindow;
+				if (contextWindow) run.summary.contextWindow = contextWindow;
 				run.summary.lastActivity = oneLine(messageText(message) || "thinking", 100);
 			}
 			this.emitUpdate(run, onUpdate);
@@ -887,12 +1111,13 @@ export class SubagentManager {
 		}
 		if (event.type === "turn_end") {
 			run.turnCount = (run.turnCount ?? 0) + 1;
-			run.summary.usage.turns = Math.max(run.summary.usage.turns, run.turnCount);
+			run.summary.usage.turns += 1;
 			const { maxTurns } = run.limits;
 			const softAt = Math.max(1, Math.floor(maxTurns * 0.8));
 			if (softAt < maxTurns && run.turnCount >= softAt) {
 				this.requestWrapUp(run, `${maxTurns - run.turnCount} model step${maxTurns - run.turnCount === 1 ? "" : "s"} left`);
 			}
+			this.checkContextWindow(run);
 			if (run.turnCount >= maxTurns) {
 				this.stopRun(
 					run,
@@ -900,6 +1125,27 @@ export class SubagentManager {
 					`Stopped after ${maxTurns} turns at the step limit; the report may be incomplete.`,
 				);
 			}
+			this.emitUpdate(run, onUpdate);
+			this.scheduleWidgetUpdate();
+			return;
+		}
+		if (event.type === "compaction_start") {
+			run.summary.lastActivity = `compacting (${event.reason})`;
+			this.emitUpdate(run, onUpdate);
+			this.scheduleWidgetUpdate();
+			return;
+		}
+		if (event.type === "compaction_end") {
+			if (event.errorMessage) {
+				const warning = `Compaction failed (${event.reason}): ${event.errorMessage}`;
+				if (!run.summary.warnings.includes(warning)) run.summary.warnings.push(warning);
+			} else if (event.reason === "overflow") {
+				const warning = "Context overflow triggered compaction; recovery was allowed.";
+				if (!run.summary.warnings.includes(warning)) run.summary.warnings.push(warning);
+			}
+			run.summary.lastActivity = event.aborted
+				? `compaction ${event.reason} cancelled`
+				: `compaction ${event.reason} complete`;
 			this.emitUpdate(run, onUpdate);
 			this.scheduleWidgetUpdate();
 			return;
@@ -928,6 +1174,40 @@ export class SubagentManager {
 		}
 	}
 
+	/** Soft context-window wrap-up at ~80% (C2), once per prompt. */
+	private checkContextWindow(run: Run): void {
+		if (run.done || run.abortReason || run.retired || run.wrapUpRequested) return;
+		let tokens: number | undefined;
+		let contextWindow: number | undefined;
+		let percent: number | undefined;
+		try {
+			const usage = run.session?.getContextUsage?.();
+			if (usage && typeof usage.tokens === "number" && usage.contextWindow > 0) {
+				tokens = usage.tokens;
+				contextWindow = usage.contextWindow;
+				percent = typeof usage.percent === "number" ? usage.percent : (tokens / contextWindow) * 100;
+			}
+		} catch {
+			// Fall back to message usage below.
+		}
+		if (tokens === undefined || contextWindow === undefined) {
+			tokens = run.summary.usage.contextTokens;
+			contextWindow =
+				run.session?.model?.contextWindow ??
+				run.model?.contextWindow ??
+				run.parentModel?.contextWindow;
+			if (tokens > 0 && contextWindow && contextWindow > 0) {
+				percent = (tokens / contextWindow) * 100;
+			}
+		}
+		if (contextWindow && contextWindow > 0) run.summary.contextWindow = contextWindow;
+		if (!tokens || !contextWindow || percent === undefined) return;
+		const rounded = Math.round(percent);
+		if (percent >= 80) {
+			this.requestWrapUp(run, `context window nearly full (${rounded}%)`);
+		}
+	}
+
 	private emitUpdate(run: Run, onUpdate: UpdateCallback | undefined): void {
 		if (!onUpdate || run.done) return;
 		const runs = [...this.runs.values()].filter((item) => item.summary.createdAt >= run.summary.createdAt);
@@ -939,7 +1219,7 @@ export class SubagentManager {
 
 	/** Ask a child that is near a limit to stop investigating and report now. */
 	private requestWrapUp(run: Run, note: string): void {
-		if (run.done || run.abortReason || run.wrapUpRequested || run.question) return;
+		if (run.done || run.abortReason || run.retired || run.wrapUpRequested || run.question) return;
 		run.wrapUpRequested = true;
 		const message =
 			`You are approaching the run limit (${note}). ` +
@@ -967,6 +1247,7 @@ export class SubagentManager {
 		if (run.done || run.abortReason) return;
 		run.abortReason = reason;
 		run.abortMessage = message;
+		dropWaitingWaiters(run);
 		this.rejectQuestion(run, new Error(message ?? `Subagent ${reason}.`));
 		const writeCancel = run.writeCancel;
 		run.writeCancel = undefined;
@@ -1207,13 +1488,35 @@ export class SubagentManager {
 		waiter?.(false);
 	}
 
+	private stopDescendantRuns(parent: Run, status: RunStatus, error?: string): void {
+		if (status === "completed") return;
+		const reason: "aborted" | "cancelled" | "timeout" | "limit" =
+			status === "aborted" || status === "cancelled" || status === "timeout" || status === "limit"
+				? status
+				: "cancelled";
+		const message =
+			reason === status && error
+				? error
+				: `Parent subagent ${parent.summary.name} [${parent.summary.id}] ended with status ${status}; stopped.`;
+		const children = [...this.runs.values()].filter(
+			(child) => child.parentRunId === parent.summary.id && !child.done && isActive(child),
+		);
+		for (const child of children) {
+			child.suppressCompletion = true;
+			this.stopRun(child, reason, message);
+			this.stopDescendantRuns(child, status, error);
+		}
+	}
+
 	private completeRun(run: Run, status: RunStatus, error?: string): void {
 		if (run.done) return;
 		run.done = true;
 		run.summary.status = status;
 		run.summary.endedAt = Date.now();
 		run.summary.stalled = false;
-		run.summary.output = run.summary.output || runOutput(run);
+		if (run.summary.output === undefined) {
+			run.summary.output = run.lastAssistant ? messageText(run.lastAssistant) : "";
+		}
 		if (error) run.summary.error = error;
 		// A failed resume keeps the report from before the resume started. Do this
 		// before queueCompletion so a TUI notification carries the old report too.
@@ -1221,6 +1524,50 @@ export class SubagentManager {
 			run.summary.output = run.resumePreviousOutput;
 		}
 		run.resumePreviousOutput = undefined;
+		const finalContextWindow =
+			run.summary.contextWindow ??
+			run.session?.model?.contextWindow ??
+			run.model?.contextWindow ??
+			run.parentModel?.contextWindow;
+		if (finalContextWindow) run.summary.contextWindow = finalContextWindow;
+		try {
+			const s = run.summary;
+			const artifact = this.resultStore.record(
+				{
+					runId: s.id,
+					name: s.name,
+					agent: s.agent,
+					template: s.template,
+					status: s.status,
+					task: s.task,
+					context: s.context,
+					output: s.output ?? "",
+					error: s.error,
+					files: [...s.files],
+					usage: { ...s.usage },
+					model: s.model,
+					createdAt: s.createdAt,
+					startedAt: s.startedAt,
+					endedAt: s.endedAt ?? Date.now(),
+					cwd: run.cwd,
+					parentRunId: s.parentRunId,
+					parentName: s.parentName,
+					depth: s.depth,
+					access: s.access,
+					tools: [...s.tools],
+					warnings: [...s.warnings],
+					retired: Boolean(s.retired || run.retired),
+				},
+				this.config.retainedResults ?? 100,
+			);
+			s.resultRef = artifact.ref;
+		} catch (persistError) {
+			run.summary.warnings.push(
+				`Could not persist result: ${persistError instanceof Error ? persistError.message : String(persistError)}`,
+			);
+		}
+		if (isFailure(run)) this.stopDescendantRuns(run, status, error);
+		dropWaitingWaiters(run);
 		this.rejectQuestion(run, new Error(error ?? "Subagent finished."));
 		const writeCancel = run.writeCancel;
 		run.writeCancel = undefined;
@@ -1232,10 +1579,11 @@ export class SubagentManager {
 			(run.summary.background || run.notifyOnComplete) &&
 			!run.suppressCompletion &&
 			run.summary.status !== "cancelled" &&
-			!run.collected &&
+			(!run.collected || run.forceCompletionNotify === true) &&
 			!this.disposed;
 		run.suppressCompletion = false;
 		run.notifyOnComplete = false;
+		run.forceCompletionNotify = false;
 		if (shouldNotify) this.queueCompletion(run);
 		this.retainRuns();
 		this.updateWidget();
@@ -1279,14 +1627,26 @@ export class SubagentManager {
 	}
 
 	private retainRuns(): void {
-		const completed = [...this.runs.values()]
-			.filter((run) => run.done && !isActive(run))
-			.sort((a, b) => (a.summary.endedAt ?? a.summary.createdAt) - (b.summary.endedAt ?? b.summary.createdAt));
-		while (completed.length > this.config.retainedSessions) {
-			const run = completed.shift();
-			if (!run) break;
-			// An uncollected completion is already copied into pendingCompletions,
-			// so the summary survives even when the live session is released.
+		const cap = this.config.retainedSessions ?? 20;
+		const done = [...this.runs.values()].filter((run) => run.done && !isActive(run));
+		// Pending completions and uncollected background results are pinned; the cap
+		// may be exceeded rather than losing a result the parent has not collected.
+		const isPinned = (run: Run) =>
+			this.pendingCompletions.has(run.summary.id) ||
+			(run.summary.background && !run.collected);
+		const evictable = done
+			.filter((run) => !isPinned(run))
+			.sort((a, b) => {
+				const priority = (run: Run) =>
+					(run.collected && !run.summary.background) || isFailure(run) ? 0 : run.summary.background ? 1 : 2;
+				const diff = priority(a) - priority(b);
+				if (diff !== 0) return diff;
+				return (a.summary.endedAt ?? a.summary.createdAt) - (b.summary.endedAt ?? b.summary.createdAt);
+			});
+		while (done.length > cap && evictable.length > 0) {
+			const run = evictable.shift()!;
+			const index = done.indexOf(run);
+			if (index >= 0) done.splice(index, 1);
 			run.collected = true;
 			try {
 				run.unsubscribe?.();
@@ -1311,25 +1671,23 @@ export class SubagentManager {
 	private async send(
 		run: Run,
 		message: string,
-		options: { notifyOnComplete?: boolean } = {},
+		_options: { notifyOnComplete?: boolean } = {},
 	): Promise<SendOutcome> {
 		if (run.question) {
+			run.collected = true;
 			this.answerQuestion(run, message);
 			return {
 				text: `Answered ${run.summary.name} [${run.summary.id}]: ${message}`,
 				isError: false,
 			};
 		}
-		if (!run.session) {
-			if (run.summary.status === "queued" || run.summary.status === "running") {
-				run.pendingSteers.push(message);
-				this.scheduleWidgetUpdate();
-				return {
-					text: `Message queued for ${run.summary.name} [${run.summary.id}] when the session starts.`,
-					isError: false,
-				};
-			}
-			throw new Error(`Subagent ${run.summary.id} has no live session. Start a new task instead.`);
+		if (run.done) {
+			return {
+				text:
+					`Subagent ${run.summary.name} [${run.summary.id}] is ${run.summary.status}. ` +
+					`Use subagent_control({ action: "resume", id: "${run.summary.id}", message }) to continue the session.`,
+				isError: true,
+			};
 		}
 		if (run.resumePromise) {
 			return {
@@ -1337,25 +1695,67 @@ export class SubagentManager {
 				isError: true,
 			};
 		}
-		if (!run.done) {
-			// sendUserMessage defaults to no template expansion; be explicit because steering
-			// messages are arbitrary text and must not run extension commands or templates.
-			await run.session.sendUserMessage(message, {
-				deliverAs: "steer",
-				expandPromptTemplates: false,
-			});
-			this.scheduleWidgetUpdate();
+		if (!run.session) {
+			if (run.summary.status === "queued" || run.summary.status === "running") {
+				run.collected = true;
+				run.pendingSteers.push(message);
+				this.scheduleWidgetUpdate();
+				return {
+					text: `Message queued for ${run.summary.name} [${run.summary.id}] when the session starts.`,
+					isError: false,
+				};
+			}
 			return {
-				text: `Message queued for ${run.summary.name} [${run.summary.id}] at its next turn boundary.`,
-				isError: false,
+				text:
+					`Subagent ${run.summary.id} has no live session. ` +
+					`Start a fresh subagent with a handoff instead.`,
+				isError: true,
 			};
 		}
+		// sendUserMessage defaults to no template expansion; be explicit because steering
+		// messages are arbitrary text and must not run extension commands or templates.
+		await run.session.sendUserMessage(message, {
+			deliverAs: "steer",
+			expandPromptTemplates: false,
+		});
+		run.collected = true;
+		this.scheduleWidgetUpdate();
+		return {
+			text: `Message queued for ${run.summary.name} [${run.summary.id}] at its next turn boundary.`,
+			isError: false,
+		};
+	}
 
+	private async resumeCompleted(
+		run: Run,
+		message: string,
+		options: { notifyOnComplete?: boolean } = {},
+	): Promise<SendOutcome> {
+		if (run.retired || run.summary.retired) {
+			throw new Error(
+				`Subagent ${run.summary.name} [${run.summary.id}] is retired after context compaction. Start a fresh subagent with a handoff instead.`,
+			);
+		}
+		if (!run.session) {
+			throw new Error(
+				`Subagent ${run.summary.id} has no live session. Start a fresh subagent with a handoff instead.`,
+			);
+		}
+		if (run.resumePromise) {
+			return {
+				text: `Subagent ${run.summary.name} [${run.summary.id}] is already resuming; wait for it to finish.`,
+				isError: true,
+			};
+		}
 		const previousOutput = run.summary.output ?? runOutput(run);
 		this.pendingCompletions.delete(run.summary.id);
 		run.notifyOnComplete = options.notifyOnComplete ?? false;
+		run.forceCompletionNotify = options.notifyOnComplete === true;
 		run.suppressCompletion = options.notifyOnComplete !== true;
 		run.resumePreviousOutput = previousOutput;
+		// The caller collects the resumed report (or, for TUI resume, receives the
+		// completion notification).
+		run.collected = true;
 		const resumePromise = this.resumeRun(run, message);
 		run.resumePromise = resumePromise;
 		try {
@@ -1466,6 +1866,7 @@ export class SubagentManager {
 			run.summary.lastActivity = "waiting for the orchestrator";
 			run.lastEventAt = Date.now();
 			signal?.addEventListener("abort", onAbort, { once: true });
+			notifyWaitingWaiters(run);
 			this.scheduleWidgetUpdate();
 			void this.notifyQuestion(run);
 		});
@@ -1486,6 +1887,7 @@ export class SubagentManager {
 		const question = run.question;
 		if (!question) return;
 		run.question = undefined;
+		dropWaitingWaiters(run);
 		if (question.timer) clearTimeout(question.timer);
 		run.summary.question = undefined;
 		run.summary.stalled = false;
@@ -1550,6 +1952,17 @@ export class SubagentManager {
 		return { runs: runs.map(cloneSummary), isError };
 	}
 
+	private filesLine(summary: RunSummary, prefix = ""): string | undefined {
+		if (summary.files.length === 0) return undefined;
+		return `${prefix}Files: ${truncateChars(summary.files.join(", "), 400, "Files")}`;
+	}
+
+	private usageLine(summary: RunSummary, prefix = ""): string | undefined {
+		const usage = formatUsageStats(summary.usage, undefined, summary.contextWindow);
+		if (!usage) return undefined;
+		return `${prefix}Usage: ${truncateChars(usage, 240, "Usage")}`;
+	}
+
 	private spawnEntry(
 		run: Run,
 		partial: boolean,
@@ -1561,12 +1974,14 @@ export class SubagentManager {
 		if (s.depth > 1) header += ` · depth ${s.depth}${s.parentName ? ` · parent ${s.parentName}` : ""}`;
 		if (s.fork) header += " · fork";
 		if (s.stalled) header += " · stalled";
+		if (s.retired || run.retired) header += " · retired";
 
 		const blocks = [header];
 		if (s.error) blocks.push(`Error: ${truncateChars(s.error, 500, "Error")}`);
 		if (s.question) {
 			blocks.push(`Question: ${truncateChars(s.question, 500, "Question")}`);
 			blocks.push(`Answer with subagent_control({ action: "answer", id: "${s.id}", message: "..." }).`);
+			blocks.push(`Then collect with subagent_control({ action: "wait", id: "${s.id}" }).`);
 		}
 		if (partial && isActive(run) && s.lastActivity) {
 			blocks.push(`Last activity: ${truncateChars(s.lastActivity, 200, "Activity")}`);
@@ -1574,7 +1989,12 @@ export class SubagentManager {
 		if (s.warnings.length > 0) {
 			blocks.push(`Warnings: ${truncateChars(s.warnings.join(" | "), 500, "Warnings")}`);
 		}
-		if (s.background && isActive(run)) {
+		const filesLine = this.filesLine(s);
+		if (filesLine) blocks.push(filesLine);
+		const usageLine = this.usageLine(s);
+		if (usageLine) blocks.push(usageLine);
+		if (s.resultRef) blocks.push(`Result: ${s.resultRef}`);
+		if ((s.background && isActive(run)) || (partial && isActive(run) && !s.background)) {
 			blocks.push(`Use subagent_control({ action: "wait", id: "${s.id}" }) to collect the result.`);
 		}
 
@@ -1623,12 +2043,29 @@ export class SubagentManager {
 	private renderSpawnContent(runs: Run[], partial: boolean): string {
 		if (runs.length === 0) return "No subagents.";
 		const activeBackground = runs.filter((run) => run.summary.background && isActive(run));
-		const prefix =
-			activeBackground.length > 0
-				? [
-						`${activeBackground.length} background subagent${activeBackground.length === 1 ? "" : "s"} running. They will send a completion message; use subagent_control wait/send/cancel/list for control.`,
-					]
-				: [];
+		const waitingForeground = runs.filter(
+			(run) => !run.summary.background && run.summary.status === "waiting",
+		);
+		const runningForeground = runs.filter(
+			(run) => !run.summary.background && run.summary.status === "running",
+		);
+		const prefix: string[] = [];
+		if (waitingForeground.length > 0) {
+			const ids = waitingForeground.map((run) => `"${run.summary.id}"`).join(", ");
+			prefix.push(
+				`${waitingForeground.length} foreground subagent${waitingForeground.length === 1 ? "" : "s"} waiting for an answer (${ids}). ` +
+					`Answer with subagent_control({ action: "answer", id, message }), then collect the report with subagent_control({ action: "wait", id }).`,
+			);
+			if (runningForeground.length > 0) {
+				prefix.push(
+					`${runningForeground.length} sibling foreground subagent${runningForeground.length === 1 ? "" : "s"} still running; use subagent_control wait to collect them or rely on their completion notifications.`,
+				);
+			}
+		} else if (activeBackground.length > 0) {
+			prefix.push(
+				`${activeBackground.length} background subagent${activeBackground.length === 1 ? "" : "s"} running. They will send a completion message; use subagent_control wait/send/resume/cancel/list for control.`,
+			);
+		}
 		return this.joinBudgeted(
 			prefix,
 			runs.map((run) => this.spawnEntry(run, partial)),
@@ -1645,13 +2082,17 @@ export class SubagentManager {
 		let line = `${statusIcon(s.status)} ${s.name} [${s.id}] · ${s.status} · ${kind} · ${s.access}`;
 		if (s.depth > 1) line += ` · depth ${s.depth}${s.parentName ? ` · parent ${s.parentName}` : ""}`;
 		if (s.stalled) line += " · stalled";
+		if (s.retired || run.retired) line += " · retired";
 		if (s.lastActivity && isActive(run)) {
 			line += ` · ${truncateChars(s.lastActivity, 200, "Activity")}`;
 		}
-		if (s.usage.turns) line += ` · ${formatUsageStats(s.usage)}`;
-
 		const blocks = [line];
 		if (s.question) blocks.push(`  Question: ${truncateChars(s.question, 500, "Question")}`);
+		const usage = formatUsageStats(s.usage, s.model, s.contextWindow);
+		if (usage) blocks.push(`  Usage: ${truncateChars(usage, 200, "Usage")}`);
+		const filesLine = this.filesLine(s, "  ");
+		if (filesLine) blocks.push(filesLine);
+		if (s.resultRef) blocks.push(`  Result: ${s.resultRef}`);
 		if (action === "wait") {
 			if (s.error) blocks.push(`  Error: ${truncateChars(s.error, 500, "Error")}`);
 			const output = s.output;
@@ -1680,14 +2121,25 @@ export class SubagentManager {
 		if (this.disposed) return false;
 		const output =
 			[s.error ? `Error: ${s.error}` : "", s.output ?? ""].filter(Boolean).join("\n\n") || "(no output)";
-		const content = [
+		const metadata: string[] = [];
+		const filesLine = this.filesLine(s);
+		if (filesLine) metadata.push(truncateChars(filesLine, 240, "Files"));
+		const usageLine = this.usageLine(s);
+		if (usageLine) metadata.push(truncateChars(usageLine, 180, "Usage"));
+		if (s.resultRef) metadata.push(`Result: ${s.resultRef}`);
+		const maxCompletion = this.config.maxCompletionChars ?? 8_000;
+		const prefix = [
 			`Subagent ${s.name} [${s.id}] ${s.status}.`,
 			s.background ? "This was a background run." : "",
-			truncateChars(output, this.config.maxCompletionChars, "Completion output"),
-			`Use subagent_control({ action: "wait", id: "${s.id}" }) to retrieve it, or "send" to continue the session.`,
-		]
-			.filter(Boolean)
-			.join("\n\n");
+		].filter(Boolean);
+		const instruction = `Use subagent_control({ action: "wait", id: "${s.id}" }) to retrieve it, or "resume" to continue the session.`;
+		const fixed = [...prefix, ...metadata, instruction].join("\n\n");
+		const outputBudget = Math.max(0, maxCompletion - fixed.length - 8);
+		const outputBlock = truncateChars(output, outputBudget, "Completion output");
+		let content = [...prefix, outputBlock, ...metadata, instruction].filter(Boolean).join("\n\n");
+		if (content.length > maxCompletion) {
+			content = truncateChars(content, maxCompletion, "Completion");
+		}
 		const message = {
 			customType: "subagent-complete",
 			content,
@@ -1764,9 +2216,10 @@ export class SubagentManager {
 			const id = theme.fg("dim", `[${s.id}]`);
 			const meta = theme.fg("muted", `${s.background ? "bg" : "fg"} ${s.access}`);
 			const stalled = s.stalled ? theme.fg("warning", " · stalled") : "";
+			const retired = s.retired ? theme.fg("warning", " · retired") : "";
 			const activity = s.lastActivity ? theme.fg("dim", ` · ${oneLine(s.lastActivity, 60)}`) : "";
 			const elapsed = formatDuration((s.endedAt ?? now) - s.createdAt);
-			lines.push(`${icon} ${name} ${id} ${meta}${stalled}${theme.fg("dim", ` · ${elapsed}`)}${activity}`);
+			lines.push(`${icon} ${name} ${id} ${meta}${stalled}${retired}${theme.fg("dim", ` · ${elapsed}`)}${activity}`);
 		}
 		if (runs.length > 6) lines.push(theme.fg("muted", `… +${runs.length - 6} more`));
 		try {
@@ -1780,10 +2233,23 @@ export class SubagentManager {
 		return this.config;
 	}
 
+	getResultStore(): ResultStore {
+		return this.resultStore;
+	}
+
+	markRunRetired(run: Run): void {
+		run.retired = true;
+		run.summary.retired = true;
+		this.scheduleWidgetUpdate();
+	}
+
 	async sendMessage(id: string, message: string): Promise<string> {
 		const run = this.requireRun(id);
-		const result = await this.send(run, message, { notifyOnComplete: true });
+		const result = run.done
+			? await this.resumeCompleted(run, message, { notifyOnComplete: true })
+			: await this.send(run, message);
 		if (result.isError) throw new Error(result.text);
+		this.retainRuns();
 		return result.text;
 	}
 
