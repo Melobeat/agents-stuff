@@ -48,10 +48,24 @@ test("cache key separates policy, format, selector, and canonical URL", () => {
   assert.notEqual(base, cacheKey("https://example.com/b", "markdown", undefined, false));
 });
 
-test("raw cache key is format-independent but policy-sensitive", () => {
-  assert.equal(rawCacheKey("https://example.com/a", false), rawCacheKey("https://example.com/a", false));
-  assert.notEqual(rawCacheKey("https://example.com/a", false), rawCacheKey("https://example.com/a", true));
-  assert.notEqual(rawCacheKey("https://example.com/a", false), rawCacheKey("https://example.com/b", false));
+test("raw cache key separates policy, Accept headers, and URL", () => {
+  const accept = "text/html,application/xhtml+xml";
+  assert.equal(
+    rawCacheKey("https://example.com/a", false, accept),
+    rawCacheKey("https://example.com/a", false, accept),
+  );
+  assert.notEqual(
+    rawCacheKey("https://example.com/a", false, accept),
+    rawCacheKey("https://example.com/a", true, accept),
+  );
+  assert.notEqual(
+    rawCacheKey("https://example.com/a", false, accept),
+    rawCacheKey("https://example.com/a", false, "text/plain"),
+  );
+  assert.notEqual(
+    rawCacheKey("https://example.com/a", false, accept),
+    rawCacheKey("https://example.com/b", false, accept),
+  );
 });
 
 test("sized cache entries are bounded by bytes, not characters", () => {

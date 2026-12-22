@@ -211,6 +211,67 @@ test("a meta-refresh shell reports the destination", async () => {
   );
 });
 
+test("html with a selector can inspect meta-refresh, bot-wall, and empty shells", async () => {
+  const metaShell = `<!doctype html><html><head><title>Redirecting...</title><meta http-equiv="refresh" content="0; url=https://example.com/en/"></head><body><a id="dest" href="https://example.com/en/">Click here</a></body></html>`;
+  const meta = await extract(metaShell, "https://example.com/", "html", "#dest");
+  assert.equal(meta.extracted, true);
+  assert.match(meta.text, /^<a id="dest"/);
+  assert.match(meta.text, /Click here/);
+  assert.ok(meta.words > 0);
+  for (const format of ["markdown", "text"] as const) {
+    await assert.rejects(extract(metaShell, "https://example.com/", format, "#dest"), isFailure("blocked"));
+  }
+
+  const wallShell = `<!doctype html><html><head><title>Just a moment...</title></head><body><div id="wall">Making sure you're not a bot! Checking your browser before accessing the site.</div></body></html>`;
+  const wall = await extract(wallShell, "https://example.com/wall", "html", "#wall");
+  assert.equal(wall.extracted, true);
+  assert.match(wall.text, /^<div id="wall">/);
+  assert.match(wall.text, /Making sure/);
+  for (const format of ["markdown", "text"] as const) {
+    await assert.rejects(extract(wallShell, "https://example.com/wall", format, "#wall"), isFailure("blocked"));
+  }
+
+  const emptyShell = `<!doctype html><html><head><title>Empty Shell</title></head><body><main id="empty"></main></body></html>`;
+  const empty = await extract(emptyShell, "https://example.com/empty", "html", "#empty");
+  assert.equal(empty.extracted, true);
+  assert.equal(empty.words, 0);
+  assert.match(empty.text, /^<main id="empty">/);
+  for (const format of ["markdown", "text"] as const) {
+    await assert.rejects(extract(emptyShell, "https://example.com/empty", format, "#empty"), isFailure("empty"));
+  }
+});
+
+test("raw html without a selector still rejects shells and empty pages", async () => {
+  const metaShell = `<!doctype html><html><head><title>Redirecting...</title><meta http-equiv="refresh" content="0; url=https://example.com/en/"></head><body><a id="dest" href="https://example.com/en/">Click here</a></body></html>`;
+  await assert.rejects(extract(metaShell, "https://example.com/", "html"), isFailure("blocked"));
+
+  const wallShell = `<!doctype html><html><head><title>Just a moment...</title></head><body><div id="wall">Making sure you're not a bot! Checking your browser before accessing the site.</div></body></html>`;
+  await assert.rejects(extract(wallShell, "https://example.com/wall", "html"), isFailure("blocked"));
+
+  const emptyShell = `<!doctype html><html><head><title>Empty Shell</title></head><body><main id="empty"></main></body></html>`;
+  await assert.rejects(extract(emptyShell, "https://example.com/empty", "html"), isFailure("empty"));
+});
+
+test("extracted metadata strips control sequences, bidi controls, and zero-width characters", async () => {
+  const prose = "<p>This article paragraph contains enough ordinary prose to pass the extraction gate and describe the subject clearly.</p>".repeat(12);
+  const html = `<!doctype html><html><head><title>Metadata Test</title>
+    <meta property="og:site_name" content="\x1b[31mSite\u202e\u200b\u2060\u00adName\x1b[0m">
+    <meta name="author" content="\x1b]0;hidden\x07Author\u202d\u200bName">
+    <meta property="article:published_time" content="\x1b[32m2024-01-02\u202e\u200b\x1b[0m">
+  </head><body><article><h1>Metadata Test</h1>${prose}</article></body></html>`;
+
+  const result = await extract(html, "https://example.com/article", "markdown");
+  assert.equal(result.extracted, true);
+  assert.equal(result.site, "SiteName");
+  assert.equal(result.author, "AuthorName");
+  assert.equal(result.published, "2024-01-02");
+  const unsafe = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b\u2060\u00ad]/;
+  for (const value of [result.site, result.author, result.published]) {
+    assert.match(value ?? "", /\S/);
+    assert.doesNotMatch(value ?? "", unsafe);
+  }
+});
+
 test("titles skip a site wordmark and a generic Home shell", async () => {
   const prose = "<p>This model card describes a compact language model with enough prose to pass the extraction gate and explain its intended use in detail.</p>".repeat(6);
   const huggingFace = `<!doctype html><html><head><title>Hugging Face</title><meta property="og:site_name" content="Hugging Face"><meta property="og:title" content="Hugging Face"></head><body><article><h1>meta-llama/Llama-3.2-1B</h1>${prose}</article></body></html>`;

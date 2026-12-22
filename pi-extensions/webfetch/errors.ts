@@ -1,3 +1,5 @@
+import { redactUrl } from "./lib.ts";
+
 /** Structured context carried by a fetch failure. */
 export interface FetchFailureDetails {
   /** HTTP status, when the failure was an HTTP response. */
@@ -32,8 +34,8 @@ export class FetchFailure extends Error {
     this.name = "FetchFailure";
     this.kind = kind;
     this.status = details.status;
-    this.requestedUrl = details.requestedUrl;
-    this.finalUrl = details.finalUrl;
+    this.requestedUrl = details.requestedUrl !== undefined ? redactUrl(details.requestedUrl) : undefined;
+    this.finalUrl = details.finalUrl !== undefined ? redactUrl(details.finalUrl) : undefined;
     this.retryAfter = details.retryAfter;
     this.code = details.code;
     this.blockReason = details.blockReason;

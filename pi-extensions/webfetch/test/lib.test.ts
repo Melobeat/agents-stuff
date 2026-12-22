@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  asDate,
   chunkText,
   countWords,
   decode,
   htmlToText,
   isBlockedIp,
+  isTexty,
   normalizeCharacters,
   normalizeUrl,
   redactUrl,
@@ -16,6 +18,7 @@ import {
   stripMarkupLeaks,
   textId,
   tidy,
+  trimIncompleteUtf8,
   withTitle,
 } from "../lib.ts";
 
@@ -100,6 +103,8 @@ test("isBlockedIp blocks private, reserved, and transition addresses", () => {
     "192.168.1.1",
     "100.64.0.1",
     "203.0.113.7",
+    "192.88.99.1",
+    "192.88.99.255",
     "::1",
     "::",
     "fe80::1",
@@ -113,7 +118,17 @@ test("isBlockedIp blocks private, reserved, and transition addresses", () => {
     "64:ff9b:1::1",
     "2002:7f00:1::",
     "2001:0:5ef5:79fb:0:0:0:1",
+    "2001:2::1",
+    "2001:2:0:ffff::1",
+    "2001:10::1",
+    "2001:1f:ffff::1",
+    "2001:20::1",
+    "2001:2f:ffff::1",
+    "2001:30::1",
+    "2001:3f:ffff::1",
     "2001:db8::1",
+    "3fff::1",
+    "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
     "::ffff:0:127.0.0.1",
     "fe80::1%eth0",
     "2606:4700:4700::1111%eth0",
@@ -126,8 +141,13 @@ test("isBlockedIp blocks private, reserved, and transition addresses", () => {
     "8.8.8.8",
     "1.1.1.1",
     "93.184.216.34",
+    "192.88.98.1",
+    "192.88.100.1",
     "2606:4700:4700::1111",
     "2001:4860:4860::8888",
+    "2001:2:1::1",
+    "2001:40::1",
+    "3fff:1000::1",
   ];
   for (const address of allowed) assert.equal(isBlockedIp(address), false, address);
 });
@@ -166,6 +186,103 @@ test("decode prefers BOM, then HTTP charset, then meta charset", () => {
     text: '<meta http-equiv="content-type" content="text/html; charset=windows-1252">hé',
     charset: "windows-1252",
   });
+});
+
+test("trimIncompleteUtf8 removes only a cut trailing UTF-8 sequence", () => {
+  const encoder = new TextEncoder();
+  const complete = encoder.encode("café € 😀");
+  assert.deepEqual(trimIncompleteUtf8(complete), complete);
+
+  const ascii = encoder.encode("plain ascii");
+  assert.deepEqual(trimIncompleteUtf8(ascii), ascii);
+  assert.deepEqual(trimIncompleteUtf8(new Uint8Array()), new Uint8Array());
+
+  const twoByte = encoder.encode("café");
+  assert.deepEqual(trimIncompleteUtf8(twoByte.subarray(0, twoByte.length - 1)), encoder.encode("caf"));
+
+  const threeByte = encoder.encode("€");
+  assert.deepEqual(trimIncompleteUtf8(threeByte.subarray(0, 1)), new Uint8Array());
+  assert.deepEqual(trimIncompleteUtf8(threeByte.subarray(0, 2)), new Uint8Array());
+
+  const fourByte = encoder.encode("😀");
+  for (let cut = 1; cut <= 3; cut++) {
+    assert.deepEqual(trimIncompleteUtf8(fourByte.subarray(0, cut)), new Uint8Array(), `cut ${cut}`);
+  }
+
+  // Invalid byte runs are left untouched.
+  assert.deepEqual(trimIncompleteUtf8(new Uint8Array([0xff])), new Uint8Array([0xff]));
+  assert.deepEqual(trimIncompleteUtf8(new Uint8Array([0x80, 0x80])), new Uint8Array([0x80, 0x80]));
+  assert.deepEqual(trimIncompleteUtf8(new Uint8Array([0xc0, 0x80])), new Uint8Array([0xc0, 0x80]));
+  assert.deepEqual(trimIncompleteUtf8(new Uint8Array([0xe0, 0x80])), new Uint8Array([0xe0, 0x80]));
+});
+
+test("decode trims a cut UTF-8 tail only when requested for UTF-8", () => {
+  const encoder = new TextEncoder();
+  const cut = encoder.encode("café").subarray(0, 4);
+  assert.equal(decode(cut, "text/plain; charset=utf-8").text, "caf\uFFFD");
+  assert.deepEqual(decode(cut, "text/plain; charset=UTF-8", { trimIncompleteUtf8: true }), {
+    text: "caf",
+    charset: "utf-8",
+  });
+  assert.deepEqual(decode(cut, "text/plain; charset=utf8", { trimIncompleteUtf8: true }), {
+    text: "caf",
+    charset: "utf8",
+  });
+
+  const bomCut = new Uint8Array([0xef, 0xbb, 0xbf, ...cut]);
+  assert.deepEqual(decode(bomCut, "text/html; charset=iso-8859-1", { trimIncompleteUtf8: true }), {
+    text: "caf",
+    charset: "utf-8",
+  });
+
+  const complete = encoder.encode("café 😀");
+  assert.deepEqual(decode(complete, "text/plain; charset=utf-8", { trimIncompleteUtf8: true }), {
+    text: "café 😀",
+    charset: "utf-8",
+  });
+
+  const ascii = encoder.encode("plain ascii");
+  assert.deepEqual(decode(ascii, "text/plain; charset=utf-8", { trimIncompleteUtf8: true }), {
+    text: "plain ascii",
+    charset: "utf-8",
+  });
+
+  const latin1Cut = new Uint8Array([0x68, 0xe9]);
+  assert.deepEqual(decode(latin1Cut, "text/html; charset=iso-8859-1", { trimIncompleteUtf8: true }), {
+    text: "hé",
+    charset: "iso-8859-1",
+  });
+
+  const utf16Cut = new Uint8Array([0xff, 0xfe, 0x68]);
+  assert.deepEqual(
+    decode(utf16Cut, "text/html; charset=utf-8", { trimIncompleteUtf8: true }),
+    decode(utf16Cut, "text/html; charset=utf-8"),
+  );
+});
+
+test("isTexty rejects images and accepts text-like application types", () => {
+  assert.equal(isTexty("image/svg+xml"), false);
+  assert.equal(isTexty("IMAGE/SVG+XML; charset=utf-8"), false);
+  assert.equal(isTexty("image/png"), false);
+  for (const type of [
+    "application/graphql",
+    "application/x-www-form-urlencoded",
+    "application/x-ndjson",
+    "application/yaml",
+    "application/toml",
+    "application/csv",
+    "text/plain; charset=utf-8",
+    "text/html",
+    "application/xhtml+xml",
+    "application/json",
+    "application/ld+json",
+    "application/xml",
+    "application/atom+xml",
+    "application/javascript",
+    "",
+  ]) {
+    assert.equal(isTexty(type), true, type);
+  }
 });
 
 test("tidy preserves Markdown hard breaks and blank lines in code fences", () => {
@@ -240,9 +357,58 @@ test("countWords handles whitespace-only text", () => {
   assert.equal(countWords(" one two\nthree "), 3);
 });
 
-test("normalizeCharacters repairs soft hyphens and zero-width characters", () => {
-  assert.equal(normalizeCharacters("Ge\u00adwich\u2011tung Qualit\u00e4ts\u200b-urteil"), "Gewichtung Qualit\u00e4ts-urteil");
-  assert.equal(normalizeCharacters("a\u200db\u2060c"), "abc");
+test("normalizeCharacters maps non-breaking hyphens and preserves joining characters", () => {
+  assert.equal(normalizeCharacters("Ge\u00adwich\u2011tung Qualit\u00e4ts\u200b-urteil"), "Gewich-tung Qualitäts-urteil");
+  assert.equal(normalizeCharacters("COVID\u201119"), "COVID-19");
+  assert.equal(normalizeCharacters("Jean\u2011Luc"), "Jean-Luc");
+  assert.equal(normalizeCharacters("a\u200db\u2060c"), "a\u200dbc");
+  assert.equal(normalizeCharacters("a\u200cb\u200dc"), "a\u200cb\u200dc");
+
+  const emoji = "👨\u200d👩\u200d👧\u200d👦";
+  assert.equal(normalizeCharacters(emoji), emoji);
+  const persian = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";
+  assert.equal(normalizeCharacters(persian), persian);
+  const arabic = "\u0627\u0644\u0639\u0631\u0628\u064a\u200c\u0629";
+  assert.equal(normalizeCharacters(arabic), arabic);
+  const indic = "\u0915\u094d\u200d\u0937";
+  assert.equal(normalizeCharacters(indic), indic);
+});
+
+test("asDate accepts plausible dates and rejects coercion junk", () => {
+  const accepted = [
+    "2024-01-15",
+    "2024-01-15T12:34:56Z",
+    "2024-01-15T12:34:56.789+02:00",
+    "2024-01-15 12:34",
+    "2024",
+    "2024-01",
+    "January 15, 2024",
+    "15 Jan 2024",
+    "Mon, 15 Jan 2024 12:34:56 GMT",
+    "01/15/2024",
+  ];
+  for (const value of accepted) assert.equal(asDate(value), value, value);
+
+  const rejected = [
+    "1",
+    "12",
+    "123",
+    "12345",
+    "0",
+    "-1",
+    "1.5",
+    "1/1",
+    "© 2026",
+    "© 2026 GitHub, Inc.",
+    "copyright 2026",
+    "not a date",
+    "2024-13-45",
+    "",
+    "   ",
+    null,
+    undefined,
+  ];
+  for (const value of rejected) assert.equal(asDate(value), undefined, String(value));
 });
 
 test("stripMarkupLeaks removes raw tags but preserves fenced code", () => {

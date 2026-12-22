@@ -450,6 +450,63 @@ test("fetchPinned retries a 503 immediately when Retry-After is zero", async (t)
   assert.equal(new TextDecoder().decode(result.bytes), "recovered");
 });
 
+test("fetchPinned sends a custom Accept header", async (t) => {
+  let seenAccept: string | undefined;
+  const { server, port } = await startServer((request, response) => {
+    seenAccept = request.headers.accept;
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("ok");
+  });
+  t.after(() => stopServer(server));
+
+  const accept = "text/markdown, text/plain;q=0.9";
+  const result = await fetchPinned(`http://accept.test:${port}/`, AbortSignal.timeout(5000), {
+    allowPrivate: true,
+    resolver: fixedResolver("127.0.0.1"),
+    accept,
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(seenAccept, accept);
+});
+
+test("fetchPinned aborting during a retry delay rejects promptly and clears the timer", async (t) => {
+  let delayRequested!: () => void;
+  const inRetryDelay = new Promise<void>((resolve) => {
+    delayRequested = resolve;
+  });
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(503, { "content-type": "text/plain" });
+    response.end("busy");
+  });
+  t.after(() => stopServer(server));
+
+  const timeouts = (): number =>
+    process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
+  const timeoutsBefore = timeouts();
+  const controller = new AbortController();
+  const reason = new Error("cancel retry");
+  const fetch = fetchPinned(`http://retry-abort.test:${port}/busy`, controller.signal, {
+    allowPrivate: true,
+    resolver: fixedResolver("127.0.0.1"),
+    retries: 1,
+    retryDelayMs: () => {
+      delayRequested();
+      return 60_000;
+    },
+  });
+
+  await inRetryDelay;
+  // sleep() creates its timer synchronously after computing the delay.
+  assert.ok(timeouts() > timeoutsBefore);
+  const started = Date.now();
+  controller.abort(reason);
+  await assert.rejects(fetch, (error: unknown) => error === reason);
+  assert.ok(Date.now() - started < 1_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(timeouts() <= timeoutsBefore);
+});
+
 test("fetchPinned caps the body at maxBytes", async (t) => {
   const body = Buffer.alloc(64, 0x61);
   const { server, port } = await startServer((_request, response) => {

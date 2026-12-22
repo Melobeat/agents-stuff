@@ -44,10 +44,17 @@ const CACHE_MAX_ENTRIES = 20;
 // A total budget, not a per-page cap: long pages stay cached without letting
 // twenty multi-megabyte results pile up in memory.
 const CACHE_MAX_TOTAL_CHARS = 8_000_000;
-// Raw responses are shared by markdown/text/html; their budget is in bytes.
+// Raw responses are shared only when request Accept headers match; budget is in bytes.
 const RAW_CACHE_MAX_TOTAL_BYTES = 12_000_000;
 const FAILURE_TTL_MS = 45_000;
 const FAILURE_MAX_ENTRIES = 100;
+
+const ACCEPT_BY_FORMAT: Record<FetchFormat, string> = {
+  markdown:
+    "text/markdown;q=1.0, text/plain;q=0.9, text/html;q=0.8, application/xhtml+xml;q=0.8, */*;q=0.1",
+  text: "text/plain;q=1.0, text/markdown;q=0.8, text/html;q=0.7, application/xhtml+xml;q=0.7, */*;q=0.1",
+  html: "text/html;q=1.0, application/xhtml+xml;q=0.9, */*;q=0.1",
+};
 
 interface RawResult {
   bytes: Uint8Array;
@@ -80,6 +87,8 @@ export interface FetchRequest {
   timeoutMs: number;
   allowPrivate: boolean;
   signal?: AbortSignal;
+  /** Optional progress hook, called before extraction begins. */
+  onPhase?: (phase: "fetching" | "extracting") => void;
 }
 
 const pageCache = createPageCache<PageResult>({
@@ -130,32 +139,40 @@ interface PendingExtraction {
   onAbort: () => void;
 }
 
-let extractionWorker: Worker | undefined;
-let extractionRequestId = 0;
-const pendingExtractions = new Map<number, PendingExtraction>();
+interface ExtractionWorkerEntry {
+  worker: Worker;
+  pending: Map<number, PendingExtraction>;
+  dead: boolean;
+}
 
-/** Stop the shared worker and settle everything still waiting on it. */
-function stopExtractionWorker(error?: Error): void {
-  const worker = extractionWorker;
-  extractionWorker = undefined;
-  if (worker) void worker.terminate().catch(() => {});
-  const pending = [...pendingExtractions.entries()];
-  pendingExtractions.clear();
-  for (const [, request] of pending) {
+const MAX_EXTRACTION_WORKERS = 2;
+const extractionWorkers = new Set<ExtractionWorkerEntry>();
+let extractionRequestId = 0;
+
+/** Drop one worker from the pool and settle only the requests it was running. */
+function dropExtractionWorker(entry: ExtractionWorkerEntry, error?: Error, terminate = true): void {
+  if (entry.dead) return;
+  entry.dead = true;
+  extractionWorkers.delete(entry);
+  const pending = [...entry.pending.values()];
+  entry.pending.clear();
+  for (const request of pending) {
     request.signal.removeEventListener("abort", request.onAbort);
     request.reject(error ?? new FetchFailure("aborted", "Fetch cancelled."));
   }
+  if (terminate) void entry.worker.terminate().catch(() => {});
 }
 
-function ensureExtractionWorker(): Worker {
-  if (extractionWorker) return extractionWorker;
+function spawnExtractionWorker(): ExtractionWorkerEntry {
   const worker = new Worker(new URL("./extract-worker.ts", import.meta.url), { execArgv: [] });
+  const entry: ExtractionWorkerEntry = { worker, pending: new Map(), dead: false };
+  extractionWorkers.add(entry);
   worker.on("message", (message: ExtractWorkerMessage) => {
-    const request = pendingExtractions.get(message.id);
+    const request = entry.pending.get(message.id);
     if (!request) return;
-    pendingExtractions.delete(message.id);
+    entry.pending.delete(message.id);
     request.signal.removeEventListener("abort", request.onAbort);
-    if (pendingExtractions.size === 0) worker.unref();
+    if (entry.pending.size === 0) worker.unref();
     if (message.ok && message.result) request.resolve(message.result);
     else {
       request.reject(
@@ -168,25 +185,50 @@ function ensureExtractionWorker(): Worker {
     }
   });
   worker.on("error", (error) => {
-    if (extractionWorker === worker) {
-      stopExtractionWorker(error instanceof Error ? error : new Error(String(error)));
-    }
+    if (entry.dead) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    dropExtractionWorker(entry, new FetchFailure("network", `Extraction worker failed: ${detail}`));
   });
   worker.on("exit", (code) => {
-    if (extractionWorker === worker) {
-      stopExtractionWorker(
-        new FetchFailure("network", `Extraction worker exited before returning a result (code ${code}).`),
-      );
-    }
+    if (entry.dead) return;
+    dropExtractionWorker(
+      entry,
+      new FetchFailure("network", `Extraction worker exited before returning a result (code ${code}).`),
+      false,
+    );
   });
-  extractionWorker = worker;
   // An idle worker must not keep pi alive; a pending extraction refs it again.
   // Keep this after the listeners: adding them refs the worker again.
   worker.unref();
-  return worker;
+  return entry;
 }
 
-/** Run markdown/text extraction off the main thread; the cache signal kills it when every waiter is gone. */
+/** Warm only the first worker while the first network request runs. */
+function warmExtractionWorker(): void {
+  if (extractionWorkers.size === 0) spawnExtractionWorker();
+}
+
+/** Test hook: terminate a worker with pending work to simulate an unexpected crash. */
+export function crashExtractionWorkerForTest(): boolean {
+  const entry = [...extractionWorkers].find((candidate) => candidate.pending.size > 0);
+  if (!entry) return false;
+  void entry.worker.terminate();
+  return true;
+}
+
+function acquireExtractionWorker(): ExtractionWorkerEntry {
+  for (const entry of extractionWorkers) {
+    if (entry.pending.size === 0) return entry;
+  }
+  if (extractionWorkers.size < MAX_EXTRACTION_WORKERS) return spawnExtractionWorker();
+  let leastLoaded: ExtractionWorkerEntry | undefined;
+  for (const entry of extractionWorkers) {
+    if (!leastLoaded || entry.pending.size < leastLoaded.pending.size) leastLoaded = entry;
+  }
+  return leastLoaded ?? spawnExtractionWorker();
+}
+
+/** Run extraction off the main thread; the cache signal kills it when every waiter is gone. */
 function extractInWorker(
   html: string,
   pageUrl: string,
@@ -195,31 +237,29 @@ function extractInWorker(
   signal: AbortSignal,
 ): Promise<Extracted> {
   if (signal.aborted) return Promise.reject(new FetchFailure("aborted", "Fetch cancelled."));
-  const worker = ensureExtractionWorker();
+  const entry = acquireExtractionWorker();
   const id = ++extractionRequestId;
 
   return new Promise<Extracted>((resolve, reject) => {
     const onAbort = (): void => {
-      const request = pendingExtractions.get(id);
-      if (!request) return;
-      pendingExtractions.delete(id);
-      signal.removeEventListener("abort", onAbort);
-      request.reject(new FetchFailure("aborted", "Fetch cancelled."));
+      const current = entry.pending.get(id);
+      if (!current) return;
+      entry.pending.delete(id);
+      signal.removeEventListener("abort", current.onAbort);
+      current.reject(new FetchFailure("aborted", "Fetch cancelled."));
       // No other request needs the worker; do not leave a long extraction running.
-      if (pendingExtractions.size === 0) stopExtractionWorker();
+      if (entry.pending.size === 0) dropExtractionWorker(entry);
     };
 
-    pendingExtractions.set(id, { resolve, reject, signal, onAbort });
+    const request: PendingExtraction = { resolve, reject, signal, onAbort };
+    entry.pending.set(id, request);
     signal.addEventListener("abort", onAbort, { once: true });
+    entry.worker.ref();
     try {
-      worker.ref();
-      worker.postMessage({ id, html, pageUrl, format, selector });
+      entry.worker.postMessage({ id, html, pageUrl, format, selector });
     } catch (error) {
-      pendingExtractions.delete(id);
-      signal.removeEventListener("abort", onAbort);
       const failure = error instanceof Error ? error : new Error(String(error));
-      stopExtractionWorker(failure);
-      reject(failure);
+      dropExtractionWorker(entry, failure);
     }
   });
 }
@@ -309,7 +349,8 @@ async function loadRaw(
   options: FetchRequest,
   signal: AbortSignal,
 ): Promise<RawResult> {
-  const key = rawCacheKey(url, options.allowPrivate);
+  const accept = ACCEPT_BY_FORMAT[options.format];
+  const key = rawCacheKey(url, options.allowPrivate, accept);
   const { page } = await rawCache.run(
     key,
     async (sharedSignal) => {
@@ -318,6 +359,7 @@ async function loadRaw(
         maxBytes: MAX_BYTES,
         maxRedirects: MAX_REDIRECTS,
         userAgent: userAgentOverride(),
+        accept,
       });
       const finalUrl = response.url || url;
 
@@ -393,11 +435,11 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
       key,
       async (sharedSignal) => {
         try {
-          // Warm the extraction worker while the network request runs so its
-          // module load is not charged to the first page's extraction budget.
-          if (options.format !== "html") {
+          // Warm the first extraction worker while the network request runs so
+          // its module load is not charged to the first page's extraction budget.
+          if (options.format !== "html" || options.selector) {
             try {
-              ensureExtractionWorker();
+              warmExtractionWorker();
             } catch {
               // A broken worker shows up as an extraction failure below.
             }
@@ -425,7 +467,9 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
             );
           }
 
-          const { text: body, charset } = decode(raw.bytes, raw.contentType);
+          const { text: body, charset } = decode(raw.bytes, raw.contentType, {
+            trimIncompleteUtf8: raw.cut,
+          });
 
           // Octet-stream is often a mislabelled text page, but a real binary
           // body must not be returned as text full of NULs/replacement chars.
@@ -444,21 +488,18 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
           }
 
           const html = isHtml(raw.contentType, body);
+          try {
+            options.onPhase?.("extracting");
+          } catch {
+            // Progress hooks must never break a fetch.
+          }
 
           let extracted: Extracted;
           try {
             if (html) {
-              if (options.format === "html") {
+              if (options.format === "html" && !options.selector) {
                 extracted = await extract(body, raw.finalUrl, options.format, options.selector);
               } else {
-                const remaining = options.timeoutMs - (Date.now() - started);
-                if (remaining <= 0) {
-                  throw new FetchFailure(
-                    "timeout",
-                    `Timed out after ${options.timeoutMs} ms extracting ${redactUrl(raw.finalUrl)}.`,
-                    { requestedUrl: url, finalUrl: raw.finalUrl },
-                  );
-                }
                 extracted = await extractInWorker(
                   body,
                   raw.finalUrl,
@@ -485,8 +526,8 @@ export async function fetchPage(options: FetchRequest): Promise<PageResult> {
             }
           } catch (error) {
             if (error instanceof FetchFailure) {
-              error.requestedUrl ??= url;
-              error.finalUrl ??= raw.finalUrl;
+              error.requestedUrl ??= redactUrl(url);
+              error.finalUrl ??= redactUrl(raw.finalUrl);
               if (raw.incomplete) error.incomplete = true;
               error.code ??= raw.code;
             }
@@ -667,18 +708,30 @@ interface ErrorDetails {
   incomplete?: boolean;
 }
 
-type WebfetchDetails = PageDetails | OffsetDetails | ErrorDetails;
+interface ProgressDetails {
+  kind: "progress";
+  phase: "fetching" | "extracting";
+  url: string;
+  format: FetchFormat;
+  message: string;
+}
+
+type WebfetchDetails = PageDetails | OffsetDetails | ErrorDetails | ProgressDetails;
 
 function shorten(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
-function hostOf(url: string): string {
+function hostnameOf(url: string): string | undefined {
   try {
     return new URL(url).hostname;
   } catch {
-    return redactUrl(url);
+    return undefined;
   }
+}
+
+function hostOf(url: string): string {
+  return hostnameOf(url) ?? redactUrl(url);
 }
 
 function continuationMarker(
@@ -731,6 +784,9 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
         details && (details.kind === "error" || details.kind === "offset") ? details.error : "fetch failed";
       return new Text(theme.fg("error", `✗ ${shorten(sanitizeDisplay(String(message)), 120)}`), 0, 0);
     }
+    if (details?.kind === "progress") {
+      return new Text(theme.fg("dim", shorten(sanitizeDisplay(details.message), 120)), 0, 0);
+    }
     if (!details || details.kind !== "page") return new Text(theme.fg("dim", "no content"), 0, 0);
 
     const meta: string[] = [sanitizeDisplay(hostOf(details.finalUrl || details.url))];
@@ -758,15 +814,29 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
     return text;
   },
 
-  async execute(_toolCallId, params, signal) {
+  async execute(_toolCallId, params, signal, onUpdate) {
     const started = Date.now();
     const format = (params.format ?? "markdown") as FetchFormat;
     const maxChars = Math.max(500, Math.min(params.maxChars ?? DEFAULT_MAX_CHARS, MAX_CHARS_LIMIT));
     const offset = Math.max(0, params.offset ?? 0);
     const timeoutMs = Math.max(1000, Math.min(params.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS));
     const allowPrivate = process.env.PI_WEBFETCH_ALLOW_PRIVATE === "1";
+    const progressUrl = sanitizeDisplay(redactUrl(params.url));
+    const reportProgress = (phase: "fetching" | "extracting"): void => {
+      if (!onUpdate) return;
+      const message = `[webfetch: ${phase} ${format} ${progressUrl}]`;
+      try {
+        onUpdate({
+          content: [{ type: "text" as const, text: message }],
+          details: { kind: "progress", phase, url: progressUrl, format, message },
+        });
+      } catch {
+        // UI progress callbacks must never break the fetch.
+      }
+    };
 
     try {
+      reportProgress("fetching");
       const page = await fetchPage({
         url: params.url,
         format,
@@ -774,6 +844,7 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
         timeoutMs,
         allowPrivate,
         signal,
+        onPhase: reportProgress,
       });
 
       const pageId = textId(page.text);
@@ -786,8 +857,8 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
           details: {
             kind: "offset",
             error: message,
-            url: page.url,
-            finalUrl: page.finalUrl,
+            url: redactUrl(page.url),
+            finalUrl: redactUrl(page.finalUrl),
             title: page.title,
             chars: page.text.length,
             offset,
@@ -806,8 +877,8 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
           details: {
             kind: "offset",
             error: message,
-            url: page.url,
-            finalUrl: page.finalUrl,
+            url: redactUrl(page.url),
+            finalUrl: redactUrl(page.finalUrl),
             title: page.title,
             chars: page.text.length,
             offset,
@@ -821,6 +892,13 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
 
       const notes: string[] = [];
       if (page.extracted === false && page.note) notes.push(`[webfetch: ${page.note}]`);
+      const requestedHost = hostnameOf(page.url);
+      const finalHost = hostnameOf(page.finalUrl);
+      if (requestedHost && finalHost && requestedHost.toLowerCase() !== finalHost.toLowerCase()) {
+        notes.push(
+          `[webfetch: redirected from ${sanitizeDisplay(requestedHost)} to ${sanitizeDisplay(finalHost)}]`,
+        );
+      }
       if (page.cut) notes.push(`[webfetch: response larger than ${MAX_BYTES / 1024 / 1024} MB and was cut]`);
       if (page.incomplete) {
         notes.push(
@@ -862,8 +940,8 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
         content: [{ type: "text" as const, text: body }],
         details: {
           kind: "page",
-          url: page.url,
-          finalUrl: page.finalUrl,
+          url: redactUrl(page.url),
+          finalUrl: redactUrl(page.finalUrl),
           status: page.status,
           contentType: page.contentType,
           charset: page.charset,
@@ -887,8 +965,8 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
           incomplete: page.incomplete,
         },
         structuredContent: {
-          url: page.url,
-          finalUrl: page.finalUrl,
+          url: redactUrl(page.url),
+          finalUrl: redactUrl(page.finalUrl),
           title: page.title ?? null,
           status: page.status,
           chars: page.text.length,
@@ -915,8 +993,8 @@ export const webfetchTool = defineTool<typeof WebfetchParameters, WebfetchDetail
           kind: "error",
           error: message,
           fetchKind: failure?.kind ?? "unknown",
-          requestedUrl: failure?.requestedUrl ?? params.url,
-          finalUrl: failure?.finalUrl,
+          requestedUrl: redactUrl(failure?.requestedUrl ?? params.url),
+          finalUrl: failure?.finalUrl ? redactUrl(failure.finalUrl) : undefined,
           status: failure?.status,
           retryAfter: failure?.retryAfter,
           code: failure?.code,

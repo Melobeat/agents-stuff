@@ -1,7 +1,8 @@
 /**
- * Worker entry for markdown/text extraction. Defuddle is synchronous and can
- * take seconds on a large page; running it here lets the request timeout
- * terminate it without blocking the main thread.
+ * Worker entry for page extraction (markdown/text and html with a selector).
+ * Defuddle and DOM parsing are synchronous and can take seconds on a large
+ * page; running here lets the request timeout terminate it without blocking
+ * the main thread.
  *
  * The worker is reused: module loading (Defuddle) is the slow part, so loading
  * it once keeps ordinary pages fast. The main thread terminates it on timeout.

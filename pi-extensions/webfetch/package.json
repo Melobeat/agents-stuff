@@ -6,8 +6,8 @@
     "test": "node --import ./test/pi-modules.ts --test test/*.test.ts"
   },
   "dependencies": {
-    "defuddle": "^0.19.7",
+    "defuddle": "^0.19.13",
     "linkedom": "^0.18.15",
-    "undici": "8.13.0"
+    "undici": "8.14.1"
   }
 }

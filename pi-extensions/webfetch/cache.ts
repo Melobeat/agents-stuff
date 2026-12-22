@@ -178,9 +178,9 @@ export function cacheKey(url: string, format: FetchFormat, selector: string | un
   return `${allowPrivate ? "1" : "0"}\u0000${format}\u0000${selector ?? ""}\u0000${url}`;
 }
 
-/** The raw response is format-independent; extraction is cached separately per format/selector. */
-export function rawCacheKey(url: string, allowPrivate: boolean): string {
-  return `${allowPrivate ? "1" : "0"}\u0000raw\u0000${url}`;
+/** Raw responses are shared only when policy and request Accept headers match; extraction is cached separately per format/selector. */
+export function rawCacheKey(url: string, allowPrivate: boolean, accept: string): string {
+  return `${allowPrivate ? "1" : "0"}\u0000raw\u0000${accept}\u0000${url}`;
 }
 
 export interface FailureCacheOptions {

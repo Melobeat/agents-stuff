@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { Value } from "typebox/value";
 import { FetchFailure } from "../errors.ts";
-import { fetchPage, webfetchTool } from "../index.ts";
+import { crashExtractionWorkerForTest, fetchPage, webfetchTool } from "../index.ts";
 
 const ARTICLE = `<!doctype html>
 <html>
@@ -25,6 +25,15 @@ const ARTICLE = `<!doctype html>
 <footer>FOOTER SHOULD DISAPPEAR</footer>
 </body>
 </html>`;
+
+function slowHtml(rows: number): string {
+  const row = (index: number) =>
+    `<div class="row"><span class="k">key${index}</span><span class="v">value ${index} with some prose words</span><a href="https://example.com/${index}">link</a></div>`;
+  return `<!doctype html><html><head><title>Large extraction fixture</title></head><body><article>${Array.from(
+    { length: rows },
+    (_, index) => row(index),
+  ).join("\n")}</article></body></html>`;
+}
 
 type Handler = (request: IncomingMessage, response: ServerResponse) => void;
 
@@ -102,17 +111,22 @@ test("fetchPage extracts locally and caches identical requests", async (t) => {
   assert.equal(requests(), 1);
 });
 
-test("raw responses are cached across markdown, text, and html", async (t) => {
+test("raw responses are cached within a format and separated across formats", async (t) => {
   const { server, port, requests } = await startFixture();
   t.after(() => stopServer(server));
   const url = `http://127.0.0.1:${port}/formats`;
 
   await fetchPage({ url, format: "markdown", timeoutMs: 5000, allowPrivate: true });
+  assert.equal(requests(), 1);
+  // Different selectors for the same format reuse the raw response.
+  await fetchPage({ url, format: "markdown", selector: "article", timeoutMs: 5000, allowPrivate: true });
+  assert.equal(requests(), 1);
   await fetchPage({ url, format: "text", timeoutMs: 5000, allowPrivate: true });
+  assert.equal(requests(), 2);
   const html = await fetchPage({ url, format: "html", timeoutMs: 5000, allowPrivate: true });
+  assert.equal(requests(), 3);
 
   assert.match(html.text, /Integration Article/);
-  assert.equal(requests(), 1);
 });
 
 test("the tool returns a chunk with an exact continuation offset", async (t) => {
@@ -412,12 +426,7 @@ test("PI_WEBFETCH_USER_AGENT overrides the default user agent", async (t) => {
 test("a large page times out during extraction instead of blocking", async (t) => {
   // Many small elements make the synchronous reader slow on this device: this
   // fixture is ~750 KB and took ~21 s to extract before the worker/timeout.
-  const row = (index: number) =>
-    `<div class="row"><span class="k">key${index}</span><span class="v">value ${index} with some prose words</span><a href="https://example.com/${index}">link</a></div>`;
-  const html = `<!doctype html><html><head><title>Large extraction fixture</title></head><body><article>${Array.from(
-    { length: 5000 },
-    (_, index) => row(index),
-  ).join("\n")}</article></body></html>`;
+  const html = slowHtml(5000);
   assert.ok(html.length > 500_000);
   const { server, port } = await startServer((_request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -567,4 +576,533 @@ test("blocked private addresses surface as structured errors", async () => {
     if (previous === undefined) delete process.env.PI_WEBFETCH_ALLOW_PRIVATE;
     else process.env.PI_WEBFETCH_ALLOW_PRIVATE = previous;
   }
+});
+
+test("a short caller timeout does not cancel a shared in-flight load", async (t) => {
+  let requests = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { server, port } = await startServer((_request, response) => {
+    requests++;
+    void gate.then(() => {
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      response.end("shared slow fixture body");
+    });
+  });
+  t.after(() => stopServer(server));
+  t.after(() => release());
+  const url = `http://127.0.0.1:${port}/shared-slow?token=supersecret&page=2`;
+  const first = fetchPage({ url, format: "text", timeoutMs: 250, allowPrivate: true });
+  for (let i = 0; i < 100 && requests === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(requests, 1);
+  const second = fetchPage({ url, format: "text", timeoutMs: 5000, allowPrivate: true });
+  await assert.rejects(first, (error: unknown) => {
+    assert.ok(error instanceof FetchFailure);
+    assert.equal(error.kind, "timeout");
+    assert.match(error.message, /250 ms/);
+    assert.doesNotMatch(error.message, /supersecret/);
+    assert.match(error.message, /page=2/);
+    assert.ok(error.requestedUrl);
+    assert.doesNotMatch(error.requestedUrl, /supersecret/);
+    assert.match(error.requestedUrl, /page=2/);
+    return true;
+  });
+  release();
+  const page = await second;
+  assert.match(page.text, /shared slow fixture body/);
+  assert.equal(requests, 1);
+});
+
+test("the last caller timing out aborts and detaches the shared request", async (t) => {
+  let requests = 0;
+  let closed = 0;
+  const { server, port } = await startServer((_request, response) => {
+    requests++;
+    response.on("close", () => {
+      if (!response.writableEnded) closed++;
+    });
+  });
+  t.after(() => stopServer(server));
+  const url = `http://127.0.0.1:${port}/never`;
+  const started = Date.now();
+  await assert.rejects(
+    fetchPage({ url, format: "text", timeoutMs: 150, allowPrivate: true }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "timeout");
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 1500, "timeout must resolve promptly");
+  for (let i = 0; i < 100 && closed === 0; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(closed >= 1, "the in-flight request should be aborted when its last waiter times out");
+  await assert.rejects(
+    fetchPage({ url, format: "text", timeoutMs: 150, allowPrivate: true }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "timeout");
+      return true;
+    },
+  );
+  for (let i = 0; i < 100 && requests < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(requests, 2, "a later call must start a fresh request");
+});
+
+test("concurrent extractions run on both pool workers without queueing", async (t) => {
+  const slow = slowHtml(5000);
+  const { server, port } = await startServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(request.url?.startsWith("/slow") ? slow : ARTICLE);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  const slowCall = fetchPage({ url: `${base}/slow`, format: "markdown", timeoutMs: 1200, allowPrivate: true });
+  const slowResult = slowCall.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const started = Date.now();
+  const fast = await fetchPage({ url: `${base}/fast`, format: "markdown", timeoutMs: 2000, allowPrivate: true });
+  const elapsed = Date.now() - started;
+  assert.match(fast.text, /first paragraph/i);
+  assert.ok(elapsed < 1500, `fast extraction waited behind the slow worker (${elapsed} ms)`);
+  const slowError = await slowResult;
+  assert.ok(slowError instanceof FetchFailure);
+  assert.equal(slowError.kind, "timeout");
+});
+
+test("aborting one concurrent extraction leaves sibling work on that worker running", async (t) => {
+  const medium = slowHtml(1200);
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(medium);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  const a = fetchPage({ url: `${base}/a`, format: "markdown", timeoutMs: 15000, allowPrivate: true });
+  const b = fetchPage({ url: `${base}/b`, format: "markdown", timeoutMs: 15000, allowPrivate: true });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const controller = new AbortController();
+  const c = fetchPage({
+    url: `${base}/c`,
+    format: "markdown",
+    timeoutMs: 15000,
+    allowPrivate: true,
+    signal: controller.signal,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  controller.abort();
+  await assert.rejects(c, (error: unknown) => {
+    assert.ok(error instanceof FetchFailure);
+    assert.equal(error.kind, "aborted");
+    return true;
+  });
+  const [pageA, pageB] = await Promise.all([a, b]);
+  assert.ok(pageA.words > 10);
+  assert.ok(pageB.words > 10);
+});
+
+test("the worker pool respawns after timeout termination", async (t) => {
+  const slow = slowHtml(5000);
+  const { server, port } = await startServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(request.url?.startsWith("/slow") ? slow : ARTICLE);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  const results = await Promise.allSettled([
+    fetchPage({ url: `${base}/slow-a`, format: "markdown", timeoutMs: 1000, allowPrivate: true }),
+    fetchPage({ url: `${base}/slow-b`, format: "markdown", timeoutMs: 1000, allowPrivate: true }),
+  ]);
+  for (const result of results) {
+    assert.equal(result.status, "rejected");
+    if (result.status === "rejected") {
+      assert.ok(result.reason instanceof FetchFailure);
+      assert.equal(result.reason.kind, "timeout");
+    }
+  }
+  const page = await fetchPage({ url: `${base}/fast`, format: "markdown", timeoutMs: 5000, allowPrivate: true });
+  assert.match(page.text, /first paragraph/i);
+});
+
+test("an unexpected worker exit rejects its pending request and the pool recovers", async (t) => {
+  const slow = slowHtml(5000);
+  const { server, port } = await startServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(request.url?.startsWith("/slow") ? slow : ARTICLE);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  const slowCall = fetchPage({ url: `${base}/slow`, format: "markdown", timeoutMs: 15000, allowPrivate: true });
+  const slowResult = slowCall.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  let crashed = false;
+  for (let i = 0; i < 200 && !crashed; i++) {
+    crashed = crashExtractionWorkerForTest();
+    if (!crashed) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(crashed, true, "expected a pending extraction to crash");
+  const failure = await slowResult;
+  assert.ok(failure instanceof FetchFailure);
+  assert.equal(failure.kind, "network");
+  assert.match(failure.message, /exited|failed/i);
+
+  const page = await fetchPage({ url: `${base}/fast`, format: "markdown", timeoutMs: 5000, allowPrivate: true });
+  assert.match(page.text, /first paragraph/i);
+});
+
+test("html with a selector runs in a worker, obeys timeoutMs, and recovers", async (t) => {
+  const huge = slowHtml(30000);
+  assert.ok(huge.length > 4_000_000 && huge.length < 5 * 1024 * 1024);
+  const { server, port } = await startServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(request.url?.startsWith("/huge") ? huge : ARTICLE);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  let sawExtracting = false;
+  const started = Date.now();
+  await assert.rejects(
+    fetchPage({
+      url: `${base}/huge`,
+      format: "html",
+      selector: "article",
+      timeoutMs: 500,
+      allowPrivate: true,
+      onPhase: (phase) => {
+        if (phase === "extracting") sawExtracting = true;
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "timeout");
+      return true;
+    },
+  );
+  assert.ok(sawExtracting, "html+selector extraction should start in a worker");
+  assert.ok(Date.now() - started < 3000, "html+selector timeout must return promptly");
+  const page = await fetchPage({
+    url: `${base}/small`,
+    format: "html",
+    selector: "article",
+    timeoutMs: 5000,
+    allowPrivate: true,
+  });
+  assert.match(page.text, /<article>/);
+});
+
+test("html with a selector reads a shell that markdown and text still reject", async (t) => {
+  const shell = `<!doctype html><html><head><title>Shell</title><meta http-equiv="refresh" content="0;url=https://example.com/next"></head><body><div id="app" data-state="ready"><span>loading</span></div></body></html>`;
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(shell);
+  });
+  t.after(() => stopServer(server));
+  allowPrivate(t);
+  const url = `http://127.0.0.1:${port}/shell`;
+
+  const html = await call({ url, format: "html", selector: "#app" }, "shell-html");
+  assert.equal(html.isError, undefined);
+  assert.equal(html.details?.kind, "page");
+  if (html.details?.kind !== "page") return;
+  assert.match(textOf(html), /id="app"/);
+  assert.match(textOf(html), /data-state="ready"/);
+
+  for (const format of ["markdown", "text"]) {
+    const failed = await call({ url, format, selector: "#app" }, `shell-${format}`);
+    assert.equal(failed.isError, true);
+    assert.equal(failed.details?.kind, "error");
+    if (failed.details?.kind !== "error") continue;
+    assert.ok(["blocked", "empty"].includes(failed.details.fetchKind));
+  }
+});
+
+test("a UTF-8 response cut mid-character drops only the incomplete trailing bytes", async (t) => {
+  const prefix = "a".repeat(5 * 1024 * 1024 - 1);
+  const cutBody = `${prefix}é${"tail".repeat(10)}`;
+  const completeBody = "café complete utf8 body";
+  const { server, port } = await startServer((request, response) => {
+    const body = request.url?.startsWith("/cut") ? cutBody : completeBody;
+    response.writeHead(200, {
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": String(Buffer.byteLength(body)),
+    });
+    response.end(body);
+  });
+  t.after(() => stopServer(server));
+
+  const cut = await fetchPage({
+    url: `http://127.0.0.1:${port}/cut`,
+    format: "text",
+    timeoutMs: 5000,
+    allowPrivate: true,
+  });
+  assert.equal(cut.cut, true);
+  assert.equal(cut.bytes, 5 * 1024 * 1024);
+  assert.equal(cut.text.includes("\uFFFD"), false);
+  assert.equal(cut.text.length, 5 * 1024 * 1024 - 1);
+  assert.ok(cut.text.endsWith("a"));
+
+  const complete = await fetchPage({
+    url: `http://127.0.0.1:${port}/complete`,
+    format: "text",
+    timeoutMs: 5000,
+    allowPrivate: true,
+  });
+  assert.equal(complete.cut, false);
+  assert.equal(complete.bytes, Buffer.byteLength(completeBody));
+  assert.match(complete.text, /café complete utf8 body/);
+});
+
+test("page and offset details redact sensitive query values", async (t) => {
+  const { server, port } = await startFixture();
+  t.after(() => stopServer(server));
+  allowPrivate(t);
+  const url = `http://127.0.0.1:${port}/secret?token=supersecret&page=2`;
+  const first = await call({ url, maxChars: 500 }, "redact-page");
+  assert.equal(first.isError, undefined);
+  assert.equal(first.details?.kind, "page");
+  if (first.details?.kind !== "page") return;
+  for (const value of [first.details.url, first.details.finalUrl]) {
+    assert.doesNotMatch(value, /supersecret/);
+    assert.match(value, /\/secret\?/);
+    assert.match(value, /page=2/);
+  }
+  const structured = first.structuredContent as any;
+  assert.ok(structured);
+  assert.doesNotMatch(structured.url, /supersecret/);
+  assert.doesNotMatch(structured.finalUrl, /supersecret/);
+  assert.match(structured.url, /page=2/);
+  assert.match(structured.finalUrl, /page=2/);
+
+  const offset = await call({ url, offset: 1_000_000, maxChars: 500 }, "redact-offset");
+  assert.equal(offset.isError, true);
+  assert.equal(offset.details?.kind, "offset");
+  if (offset.details?.kind !== "offset") return;
+  for (const value of [offset.details.url, offset.details.finalUrl]) {
+    assert.doesNotMatch(value, /supersecret/);
+    assert.match(value, /\/secret\?/);
+    assert.match(value, /page=2/);
+  }
+});
+
+test("error details and FetchFailure fields redact sensitive query values", async (t) => {
+  const { server, port } = await startServer((_request, response) => {
+    response.writeHead(404, { "content-type": "text/html" });
+    response.end("<h1>missing</h1>");
+  });
+  t.after(() => stopServer(server));
+  allowPrivate(t);
+  const url = `http://127.0.0.1:${port}/missing?token=supersecret&page=2`;
+  const result = await call({ url }, "redact-error");
+  assert.equal(result.isError, true);
+  assert.equal(result.details?.kind, "error");
+  if (result.details?.kind !== "error") return;
+  assert.ok(result.details.requestedUrl);
+  assert.ok(result.details.finalUrl);
+  assert.doesNotMatch(result.details.requestedUrl, /supersecret/);
+  assert.doesNotMatch(result.details.finalUrl, /supersecret/);
+  assert.match(result.details.requestedUrl, /page=2/);
+  assert.match(result.details.finalUrl, /page=2/);
+  assert.doesNotMatch(result.details.error, /supersecret/);
+
+  const directUrl = `http://127.0.0.1:${port}/missing-direct?token=supersecret&page=2`;
+  await assert.rejects(
+    fetchPage({ url: directUrl, format: "markdown", timeoutMs: 5000, allowPrivate: true }),
+    (error: unknown) => {
+      assert.ok(error instanceof FetchFailure);
+      assert.equal(error.kind, "status");
+      assert.ok(error.requestedUrl);
+      assert.ok(error.finalUrl);
+      assert.doesNotMatch(error.requestedUrl, /supersecret/);
+      assert.doesNotMatch(error.finalUrl, /supersecret/);
+      assert.match(error.requestedUrl, /page=2/);
+      assert.match(error.finalUrl, /page=2/);
+      return true;
+    },
+  );
+});
+
+test("each format sends a matching Accept header", async (t) => {
+  const accepts = new Map<string, string | undefined>();
+  const { server, port } = await startServer((request, response) => {
+    accepts.set(request.url ?? "", request.headers.accept);
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(ARTICLE);
+  });
+  t.after(() => stopServer(server));
+  const base = `http://127.0.0.1:${port}`;
+  await fetchPage({ url: `${base}/md`, format: "markdown", timeoutMs: 5000, allowPrivate: true });
+  await fetchPage({ url: `${base}/text`, format: "text", timeoutMs: 5000, allowPrivate: true });
+  await fetchPage({ url: `${base}/html`, format: "html", timeoutMs: 5000, allowPrivate: true });
+
+  const markdown = accepts.get("/md") ?? "";
+  assert.match(markdown, /^text\/markdown/);
+  assert.match(markdown, /text\/html/);
+  assert.match(markdown, /\*\/\*;q=0\.1/);
+  const text = accepts.get("/text") ?? "";
+  assert.match(text, /^text\/plain/);
+  assert.match(text, /\*\/\*;q=0\.1/);
+  const html = accepts.get("/html") ?? "";
+  assert.match(html, /^text\/html/);
+  assert.match(html, /application\/xhtml\+xml/);
+  assert.match(html, /\*\/\*;q=0\.1/);
+});
+
+test("raw cache entries are separated by format Accept headers", async (t) => {
+  let requests = 0;
+  const { server, port } = await startServer((request, response) => {
+    requests++;
+    const accept = request.headers.accept ?? "";
+    if (accept.startsWith("text/markdown")) {
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      response.end("markdown variant body");
+      return;
+    }
+    if (accept.startsWith("text/plain")) {
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      response.end("plain variant body");
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(
+      "<!doctype html><html><head><title>Html variant</title></head><body><article><p>html variant body with enough prose to count as a real article body for this fixture.</p></article></body></html>",
+    );
+  });
+  t.after(() => stopServer(server));
+  const url = `http://127.0.0.1:${port}/accept-cache`;
+  const markdown = await fetchPage({ url, format: "markdown", timeoutMs: 5000, allowPrivate: true });
+  const text = await fetchPage({ url, format: "text", timeoutMs: 5000, allowPrivate: true });
+  const html = await fetchPage({ url, format: "html", timeoutMs: 5000, allowPrivate: true });
+  assert.match(markdown.text, /markdown variant body/);
+  assert.match(text.text, /plain variant body/);
+  assert.match(html.text, /html variant body/);
+  assert.equal(requests, 3);
+});
+
+test("a cross-host redirect adds a host-only notice on the first chunk", async (t) => {
+  const server = createServer((request, response) => {
+    const { port } = server.address() as AddressInfo;
+    if (request.url?.startsWith("/start")) {
+      response.writeHead(302, { location: `http://127.0.0.2:${port}/final?token=supersecret` });
+      response.end();
+      return;
+    }
+    if (request.url?.startsWith("/same")) {
+      response.writeHead(302, { location: "/final" });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(ARTICLE);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "0.0.0.0", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  t.after(() => stopServer(server));
+  const { port } = server.address() as AddressInfo;
+  allowPrivate(t);
+  const url = `http://127.0.0.1:${port}/start`;
+
+  const first = await call({ url, maxChars: 500 }, "cross-host-1");
+  assert.equal(first.isError, undefined);
+  assert.equal(first.details?.kind, "page");
+  if (first.details?.kind !== "page") return;
+  const note = "[webfetch: redirected from 127.0.0.1 to 127.0.0.2]";
+  assert.ok(textOf(first).includes(note));
+  assert.deepEqual(
+    first.details.notes.filter((entry) => entry.includes("redirected from")),
+    [note],
+  );
+  const structuredNotes = (first.structuredContent as any)?.notes as string[] | undefined;
+  assert.ok(structuredNotes?.includes(note));
+  assert.match(first.details.finalUrl, /^http:\/\/127\.0\.0\.2:/);
+  assert.doesNotMatch(first.details.finalUrl, /supersecret/);
+
+  const second = await call(
+    {
+      url,
+      offset: first.details.nextOffset,
+      maxChars: 500,
+      textId: first.details.textId,
+    },
+    "cross-host-2",
+  );
+  assert.equal(second.isError, undefined);
+  assert.equal(second.details?.kind, "page");
+  if (second.details?.kind !== "page") return;
+  assert.doesNotMatch(textOf(second), /redirected from/);
+  assert.ok(second.details.notes.includes(note));
+
+  const same = await call({ url: `http://127.0.0.1:${port}/same`, maxChars: 500 }, "same-host");
+  assert.equal(same.isError, undefined);
+  assert.equal(same.details?.kind, "page");
+  if (same.details?.kind !== "page") return;
+  assert.doesNotMatch(textOf(same), /redirected from/);
+  assert.equal(
+    same.details.notes.some((entry) => entry.includes("redirected from")),
+    false,
+  );
+});
+
+test("the tool reports redacted fetching and extracting progress updates", async (t) => {
+  const { server, port } = await startFixture();
+  t.after(() => stopServer(server));
+  allowPrivate(t);
+  const url = `http://127.0.0.1:${port}/progress?token=supersecret&page=2`;
+  const updates: any[] = [];
+  const result = await webfetchTool.execute(
+    "progress-call",
+    { url, maxChars: 500 } as any,
+    undefined,
+    (update) => {
+      updates.push(update);
+    },
+    {} as any,
+  );
+  assert.ok(updates.length >= 2);
+  const phases = updates.map((update) => update.details?.phase);
+  assert.ok(phases.includes("fetching"));
+  assert.ok(phases.includes("extracting"));
+  for (const update of updates) {
+    assert.equal(update.details?.kind, "progress");
+    assert.equal(update.details?.format, "markdown");
+    assert.equal(update.structuredContent, undefined);
+    assert.notEqual(update.isError, true);
+    const text = update.content?.[0]?.type === "text" ? update.content[0].text : "";
+    assert.match(text, /^\[webfetch: (fetching|extracting) markdown /);
+    assert.doesNotMatch(text, /supersecret/);
+    assert.doesNotMatch(update.details.url, /supersecret/);
+    assert.match(update.details.url, /page=2/);
+  }
+  assert.equal(result.isError, undefined);
+  assert.ok(result.structuredContent);
+  assert.equal(Value.Check(webfetchTool.outputSchema!, result.structuredContent), true);
+
+  const throwing = await webfetchTool.execute(
+    "progress-throws",
+    { url, maxChars: 500 } as any,
+    undefined,
+    () => {
+      throw new Error("progress UI failed");
+    },
+    {} as any,
+  );
+  assert.equal(throwing.isError, undefined);
+  assert.equal(throwing.details?.kind, "page");
 });

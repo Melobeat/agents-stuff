@@ -292,6 +292,13 @@ function cleanExtraction(text: string, format: FetchFormat): string {
   return stripBoilerplate(format === "markdown" ? tidy(withoutMarkup) : withoutMarkup);
 }
 
+function sanitizeMetadata(value: unknown): string | undefined {
+  const text = clean(value);
+  if (!text) return undefined;
+  const sanitized = sanitizeDisplay(normalizeCharacters(text));
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
 /** A short body made mostly of image/link lines is navigation, not an article. */
 export function looksLikeNavigation(text: string): boolean {
   const lines = text
@@ -366,15 +373,13 @@ export function fallbackText(html: string, selector?: string): string {
 /** Raw HTML and selective HTML extraction; no DOM is built without a selector. */
 async function extractHtml(html: string, pageUrl: string, selector?: string): Promise<Extracted> {
   if (selector) {
+    // With a selector, html mode is an inspection escape hatch: return the
+    // matched markup even if it is a meta-refresh/bot wall or has no text.
+    // Markdown/text extraction stays fail-closed for those shells.
     const { document } = parseHTML(html);
-    const redirectUrl = metaRefreshTarget(document);
-    if (redirectUrl) throw blockedFailure("a JavaScript or meta-refresh redirect shell", pageUrl, redirectUrl);
     const selected = selectElement(document, selector, pageUrl);
     const text = selected.outerHTML ?? "";
     const plain = textOfHtml(text);
-    if (plain.trim().length === 0) throw emptyFailure(pageUrl);
-    const blocked = detectBlock(plain);
-    if (blocked) throw blockedFailure(blocked, pageUrl);
     return {
       text,
       title: chooseTitle(document, undefined, undefined, documentTitle(document)),
@@ -387,8 +392,8 @@ async function extractHtml(html: string, pageUrl: string, selector?: string): Pr
   const redirectUrl = metaRefreshFromHtml(html);
   if (redirectUrl) throw blockedFailure("a JavaScript or meta-refresh redirect shell", pageUrl, redirectUrl);
   const plain = textOfHtml(html);
-  // Raw HTML is still a false success when it contains no readable text or is
-  // a JavaScript/bot wall; a caller can use a selector to inspect a shell.
+  // Raw HTML without a selector still rejects meta-refresh/bot walls and pages
+  // with no readable text; markdown/text keep the same fail-closed checks.
   if (plain.trim().length === 0) throw emptyFailure(pageUrl);
   const blocked = detectBlock(plain);
   if (blocked) throw blockedFailure(blocked, pageUrl);
@@ -429,7 +434,8 @@ export async function extract(
     });
     const raw = typeof result?.content === "string" ? result.content : "";
     const text = cleanExtraction(format === "markdown" ? raw : htmlToText(raw), format);
-    const title = chooseTitle(document, clean(result?.title), clean(result?.site), pageTitle);
+    const site = sanitizeMetadata(result?.site);
+    const title = chooseTitle(document, clean(result?.title), site, pageTitle);
 
     if (text.trim().length > 0) {
       const blocked = detectBlock(text);
@@ -438,9 +444,9 @@ export async function extract(
         return {
           text,
           title,
-          site: clean(result?.site),
-          author: clean(result?.author),
-          published: asDate(result?.published),
+          site,
+          author: sanitizeMetadata(result?.author),
+          published: asDate(sanitizeMetadata(result?.published)),
           words: countWords(text),
           extracted: true,
         };

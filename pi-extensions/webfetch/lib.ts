@@ -24,6 +24,7 @@ for (const [network, prefix] of [
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
   ["192.0.2.0", 24],
+  ["192.88.99.0", 24], // deprecated 6to4 relay anycast
   ["192.168.0.0", 16],
   ["198.18.0.0", 15],
   ["198.51.100.0", 24],
@@ -42,8 +43,13 @@ for (const [network, prefix] of [
   ["64:ff9b:1::", 48], // NAT64 local-use prefix (RFC 8215)
   ["100::", 64],
   ["2001::", 32], // Teredo
+  ["2001:2::", 48], // benchmarking
+  ["2001:10::", 28], // ORCHID
+  ["2001:20::", 28], // ORCHIDv2
+  ["2001:30::", 28],
   ["2001:db8::", 32],
   ["2002::", 16], // 6to4
+  ["3fff::", 20], // documentation (RFC 9637)
   ["::ffff:0:0:0", 96], // IPv4-translated
   ["fc00::", 7],
   ["fec0::", 10], // deprecated IPv6 site-local
@@ -169,20 +175,64 @@ function metaCharset(bytes: Uint8Array): string | undefined {
   );
 }
 
+/**
+ * Trim an incomplete trailing multibyte UTF-8 sequence (a lead byte plus up to
+ * three continuation bytes cut before the sequence finishes). Complete
+ * sequences and invalid byte runs are left untouched.
+ */
+export function trimIncompleteUtf8(bytes: Uint8Array): Uint8Array {
+  let index = bytes.length;
+  let continuation = 0;
+  while (index > 0 && continuation < 3 && (bytes[index - 1]! & 0xc0) === 0x80) {
+    index--;
+    continuation++;
+  }
+  if (index === 0) return bytes;
+  const leadIndex = index - 1;
+  const lead = bytes[leadIndex]!;
+  let expected: number;
+  if (lead >= 0xc0 && lead <= 0xdf) expected = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
+  else if (lead >= 0xf0 && lead <= 0xf7) expected = 4;
+  else return bytes;
+  if (expected <= continuation + 1) return bytes;
+
+  // Invalid lead/continuation combinations are not a valid cut sequence.
+  if (lead < 0xc2 || lead > 0xf4) return bytes;
+  const second = bytes[leadIndex + 1];
+  if (second !== undefined) {
+    if (lead === 0xe0 && second < 0xa0) return bytes;
+    if (lead === 0xed && second > 0x9f) return bytes;
+    if (lead === 0xf0 && second < 0x90) return bytes;
+    if (lead === 0xf4 && second > 0x8f) return bytes;
+  }
+  return bytes.subarray(0, leadIndex);
+}
+
 /** BOM, then HTTP charset, then <meta charset>, then UTF-8. */
-export function decode(bytes: Uint8Array, contentType: string): { text: string; charset: string } {
+export function decode(
+  bytes: Uint8Array,
+  contentType: string,
+  options: { trimIncompleteUtf8?: boolean } = {},
+): { text: string; charset: string } {
   const bom = bomCharset(bytes);
   const body = bytes.subarray(bom?.skip ?? 0);
   const candidates = [bom?.charset, headerCharset(contentType), metaCharset(bytes), "utf-8"];
   for (const charset of candidates) {
     if (!charset) continue;
     try {
-      return { text: new TextDecoder(charset).decode(body), charset };
+      const normalized = charset.trim().toLowerCase();
+      const input =
+        options.trimIncompleteUtf8 && (normalized === "utf-8" || normalized === "utf8")
+          ? trimIncompleteUtf8(body)
+          : body;
+      return { text: new TextDecoder(charset).decode(input), charset };
     } catch {
       // Try the next candidate instead of giving up on an unsupported header label.
     }
   }
-  return { text: new TextDecoder("utf-8").decode(body), charset: "utf-8" };
+  const input = options.trimIncompleteUtf8 ? trimIncompleteUtf8(body) : body;
+  return { text: new TextDecoder("utf-8").decode(input), charset: "utf-8" };
 }
 
 export function isHtml(contentType: string, text: string): boolean {
@@ -194,11 +244,18 @@ export function isHtml(contentType: string, text: string): boolean {
 
 export function isTexty(contentType: string): boolean {
   const mime = contentType.split(";")[0]!.trim().toLowerCase();
+  if (mime.startsWith("image/")) return false;
   return (
     mime === "" ||
     mime.startsWith("text/") ||
     mime === "application/json" ||
     mime === "application/xml" ||
+    mime === "application/graphql" ||
+    mime === "application/x-www-form-urlencoded" ||
+    mime === "application/x-ndjson" ||
+    mime === "application/yaml" ||
+    mime === "application/toml" ||
+    mime === "application/csv" ||
     mime.endsWith("+json") ||
     mime.endsWith("+xml") ||
     mime === "application/javascript"
@@ -274,10 +331,11 @@ export function tidy(text: string): string {
 
 /**
  * Remove invisible characters that break words and searches: soft hyphens,
- * non-breaking hyphens, zero-width spaces/joiners, and word joiners.
+ * zero-width spaces, and word joiners. Map non-breaking hyphens to ASCII `-`
+ * and keep ZWNJ/ZWJ so joining text and emoji sequences survive.
  */
 export function normalizeCharacters(text: string): string {
-  return text.replace(/[\u00ad\u2011\u200b\u200c\u200d\u2060]/g, "");
+  return text.replace(/[\u00ad\u200b\u2060]/g, "").replace(/\u2011/g, "-");
 }
 
 /** Run a line transform outside fenced code blocks; null drops the line. */
@@ -531,11 +589,20 @@ export function clean(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+const ISO_DATE = /^\d{4}(?:[-/.]\d{1,2}(?:[-/.]\d{1,2})?)?(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?)?$/i;
+const NUMERIC_DATE = /^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?)?$/i;
+const MONTH_NAME = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
+
 /** Defuddle happily reports "© 2026 GitHub, Inc." as a publish date. Keep only real dates. */
 export function asDate(value: unknown): string | undefined {
   const text = clean(value);
   if (!text) return undefined;
-  return Number.isNaN(Date.parse(text)) ? undefined : text;
+  if (Number.isNaN(Date.parse(text))) return undefined;
+  const dateLike =
+    ISO_DATE.test(text) ||
+    NUMERIC_DATE.test(text) ||
+    (MONTH_NAME.test(text) && /\b\d{4}\b/.test(text));
+  return dateLike ? text : undefined;
 }
 
 // ---------------------------------------------------------------------------
