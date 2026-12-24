@@ -13,6 +13,8 @@ child agents, a web page reader, and search over your own session history.
 | Path | Skill |
 |---|---|
 | [`skills/pi-sessions/`](skills/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
+| [`skills/grill-me/`](skills/grill-me/SKILL.md) | Interview the user about a plan, design, or idea until it is settled. |
+| [`skills/skill-authoring/`](skills/skill-authoring/SKILL.md) | Create, audit, and improve Agent Skills, with validation and trigger-check scripts. |
 
 ## Install
 
@@ -24,12 +26,14 @@ ln -s "$PWD/pi-extensions/subagents" ~/.pi/agent/extensions/subagents
 ln -s "$PWD/pi-extensions/webfetch"  ~/.pi/agent/extensions/webfetch
 ```
 
-Pi discovers personal skills in `~/.pi/agent/skills/`. Link the skill folder the
-same way:
+Pi discovers personal skills in `~/.pi/agent/skills/` and `~/.agents/skills/`. Link
+the skill folders the same way:
 
 ```sh
-mkdir -p ~/.pi/agent/skills
+mkdir -p ~/.pi/agent/skills ~/.agents/skills
 ln -s "$PWD/skills/pi-sessions" ~/.pi/agent/skills/pi-sessions
+ln -s "$PWD/skills/grill-me" ~/.agents/skills/grill-me
+ln -s "$PWD/skills/skill-authoring" ~/.agents/skills/skill-authoring
 ```
 
 Then restart pi or run `/reload`. `webfetch` needs its dependencies:
