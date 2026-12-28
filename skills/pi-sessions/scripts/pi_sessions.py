@@ -19,6 +19,20 @@ from datetime import datetime, timedelta
 ROLE_WEIGHT = {"user": 3.0, "assistant": 2.0, "custom": 2.0, "summary": 2.0, "tool": 1.0}
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 SUMMARY_TYPES = ("compaction", "branch_summary")
+ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[\x40-\x5f]"
+)
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def sanitize(text):
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    return CONTROL_RE.sub("", ANSI_ESCAPE_RE.sub("", text))
 
 
 def fail(message):
@@ -143,7 +157,6 @@ def session_meta(path, entries=None):
     entries = entries if entries is not None else load_entries(path)
     header = next((e for e in entries if e.get("type") == "session"), {})
     name = None
-    messages = 0
     first_user = ""
     last_activity = None
     for entry in entries:
@@ -153,7 +166,6 @@ def session_meta(path, entries=None):
         elif kind == "message":
             message = entry.get("message") or {}
             role = message.get("role")
-            messages += 1
             if role in ("user", "assistant"):
                 ts = activity_ts(entry)
                 if ts:
@@ -162,6 +174,7 @@ def session_meta(path, entries=None):
                     text = " ".join(content_text(message.get("content")).split())
                     if text:
                         first_user = text
+    messages = len(numbered_entries(entries))
     header_dt = parse_iso(header.get("timestamp"))
     created = header_dt.timestamp() if header_dt else os.path.getmtime(path)
     session_id = header.get("id") or os.path.basename(path).rsplit("_", 1)[-1].replace(".jsonl", "")
@@ -204,7 +217,7 @@ def numbered_entries(entries, all_branches=False):
             result.append(entry)
         elif kind in SUMMARY_TYPES:
             result.append(entry)
-        elif kind == "custom_message" and entry.get("display") is not False:
+        elif kind == "custom_message":
             result.append(entry)
     return result
 
@@ -245,7 +258,16 @@ def entry_text(entry):
         return "assistant", "\n".join(parts).strip()
     if role == "toolResult":
         return "tool", content_text(message.get("content")).strip()
-    return None, ""
+    if role == "bashExecution":
+        command = message.get("command") or ""
+        output = message.get("output") or ""
+        return "user", f"!{command}\n{output}".strip()
+    if role in ("custom", "hookMessage"):
+        return "custom", content_text(message.get("content")).strip()
+    if role in ("branchSummary", "compactionSummary"):
+        return "summary", (message.get("summary") or "").strip()
+    text = content_text(message.get("content")).strip() or (message.get("summary") or "").strip()
+    return (role if isinstance(role, str) and role else "?"), text
 
 
 def flatten_arguments(value):
@@ -266,8 +288,18 @@ def display_role(entry):
         return "branch"
     if kind == "custom_message":
         return "custom"
-    role = (entry.get("message") or {}).get("role") or "?"
-    return "tool" if role == "toolResult" else role
+    role = (entry.get("message") or {}).get("role")
+    if not isinstance(role, str) or not role:
+        return "?"
+    if role == "toolResult":
+        return "tool"
+    if role == "bashExecution":
+        return "user"
+    if role in ("custom", "hookMessage"):
+        return "custom"
+    if role in ("branchSummary", "compactionSummary"):
+        return "summary"
+    return role
 
 
 def parse_query(query):
@@ -336,11 +368,12 @@ def shorten_path(path):
 
 
 def one_line(text, width):
-    text = " ".join(text.split())
+    text = " ".join(sanitize(text).split())
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
 def snippet(text, terms, width):
+    text = sanitize(text)
     low = text.lower()
     positions = [low.find(term) for term in terms if term in low]
     position = min(positions) if positions else 0
@@ -352,6 +385,7 @@ def snippet(text, terms, width):
 
 
 def cut(text, limit):
+    text = sanitize(text)
     if len(text) <= limit:
         return text, False
     return text[:limit] + f"\n... [cut {len(text) - limit} of {len(text)} chars; raise --chars]", True
@@ -419,10 +453,10 @@ def cmd_list(args, root):
         title = meta["name"] or meta["first_user"] or "(no messages)"
         line = (
             f"[{index:>2}] {fmt_dt(meta['modified'])}  id={short_id(meta['id'])}  "
-            f"msgs={meta['messages']:<4} {shorten_path(meta['cwd'])}  {one_line(title, 60)}"
+            f"msgs={meta['messages']:<4} {sanitize(shorten_path(meta['cwd']))}  {one_line(title, 60)}"
         )
         if args.paths:
-            line += f"  path={meta['path']}"
+            line += f"  path={sanitize(meta['path'])}"
         print(line)
     if len(metas) > limit:
         print(f"... {len(metas) - limit} more; --limit 0 for all")
@@ -445,8 +479,9 @@ def cmd_search(args, root):
         if not in_scope(meta, args):
             continue
         labels = label_map(entries if args.all else active_branch(entries))
+        scoped = numbered_entries(entries, args.all)
         hits = []
-        for number, entry in enumerate(numbered_entries(entries, args.all), 1):
+        for number, entry in enumerate(scoped, 1):
             role, text = entry_text(entry)
             if role is None or not text:
                 continue
@@ -470,7 +505,7 @@ def cmd_search(args, root):
         title = meta["name"] or meta["first_user"]
         bonus = 5.0 if title and all(term in title.lower() for term in terms) else 0.0
         top = sorted(sorted(hits, key=lambda hit: -hit["score"])[: args.hits], key=lambda hit: hit["n"])
-        sessions.append({**meta, "hits": hits, "top": top, "score": sum(h["score"] for h in hits) + bonus})
+        sessions.append({**meta, "messages": len(scoped), "hits": hits, "top": top, "score": sum(h["score"] for h in hits) + bonus})
     sessions.sort(key=lambda item: (-item["score"], -item["modified"]))
     elapsed = time.time() - started
     if not sessions:
@@ -486,11 +521,11 @@ def cmd_search(args, root):
         current = "  [current session]" if current_file and os.path.abspath(item["path"]) == current_file else ""
         print(
             f"[{index}] {fmt_dt(item['modified'])}  id={short_id(item['id'])}  msgs={item['messages']:<4}  "
-            f"{shorten_path(item['cwd'])}  score={item['score']:.1f}  {one_line(title, 55)}{current}"
+            f"{sanitize(shorten_path(item['cwd']))}  score={item['score']:.1f}  {one_line(title, 55)}{current}"
         )
         for hit in item["top"]:
-            mark = f" [{hit['label']}]" if hit["label"] else ""
-            print(f"    m{hit['n']:<4} {hit['role']:<9} {snippet(hit['text'], terms, args.chars)}{mark}")
+            mark = f" [{sanitize(hit['label'])}]" if hit["label"] else ""
+            print(f"    m{hit['n']:<4} {sanitize(hit['role']):<9} {snippet(hit['text'], terms, args.chars)}{mark}")
         if len(item["hits"]) > len(item["top"]):
             print(f"    ... {len(item['hits']) - len(item['top'])} more hits; --hits N to show")
     if len(sessions) > limit:
@@ -534,8 +569,18 @@ def render_read(entry, args):
         name = message.get("toolName") or "tool"
         text = content_text(content)
         if not args.tools:
-            return f"[{name} result: {len(text)} chars; add --tools to read]", False
+            return sanitize(f"[{name} result: {len(text)} chars; add --tools to read]"), False
         parts.append(f"[{name} result]\n{text}")
+    elif role == "bashExecution":
+        command = message.get("command") or ""
+        output = message.get("output") or ""
+        parts.append(f"!{command}\n{output}".strip())
+    elif role in ("custom", "hookMessage"):
+        parts.append(content_text(content))
+    elif role in ("branchSummary", "compactionSummary"):
+        parts.append((message.get("summary") or "").strip())
+    else:
+        parts.append(content_text(content).strip() or (message.get("summary") or "").strip())
     text = "\n".join(part for part in parts if part).strip()
     if hidden:
         text += f"\n[{len(hidden)} tool call(s) hidden: {', '.join(hidden)}; add --tools]"
@@ -551,14 +596,14 @@ def cmd_show(args, root):
     sequence = entries if args.all else active_branch(entries)
     numbered = numbered_entries(entries, args.all)
     labels = label_map(sequence)
-    print(f"session {meta['id']}  {meta['name'] or '(unnamed)'}")
+    print(f"session {sanitize(meta['id'])}  {sanitize(meta['name'] or '(unnamed)')}")
     print(
-        f"  cwd={meta['cwd'] or '(unknown)'}  created={fmt_dt(meta['created'])}  "
-        f"messages={meta['messages']}  branch={len(sequence)}/{len(entries)} entries"
+        f"  cwd={sanitize(meta['cwd'] or '(unknown)')}  created={fmt_dt(meta['created'])}  "
+        f"messages={len(numbered)}  branch={len(sequence)}/{len(entries)} entries"
     )
     if meta["parent"]:
-        print(f"  parent={meta['parent']}")
-    print(f"  path={path}")
+        print(f"  parent={sanitize(meta['parent'])}")
+    print(f"  path={sanitize(path)}")
     print(f"  resume: pi --session {shell_quote(path)}")
     if args.all:
         print("  scope=all branches (default is the active branch)")
@@ -572,7 +617,7 @@ def cmd_show(args, root):
             role = display_role(entry)
             stamp = parse_iso(entry.get("timestamp"))
             when = stamp.astimezone().strftime("%Y-%m-%d %H:%M") if stamp else "?"
-            print(f"\n--- m{number} {role} {when} ---")
+            print(f"\n--- m{number} {sanitize(role)} {when} ---")
             text, was_cut = render_read(entry, args)
             cut_count += was_cut
             print(text)
@@ -588,7 +633,7 @@ def cmd_show(args, root):
         if number is None:
             event = event_line(entry) if args.events else ""
             if event:
-                print(f"    --- {event}")
+                print(f"    --- {sanitize(event)}")
             continue
         if shown >= limit:
             break
@@ -599,8 +644,8 @@ def cmd_show(args, root):
             summary = "[compaction] " + summary
         elif entry.get("type") == "branch_summary":
             summary = "[branch] " + summary
-        mark = f"  [{label}]" if label else ""
-        print(f"m{number:<4} {role:<9} {fmt_time(entry.get('timestamp'))}  {summary}{mark}")
+        mark = f"  [{sanitize(label)}]" if label else ""
+        print(f"m{number:<4} {sanitize(role):<9} {fmt_time(entry.get('timestamp'))}  {summary}{mark}")
         shown += 1
     if len(numbered) > limit:
         print(f"... {len(numbered) - limit} more messages; read with --msgs A-B, or --limit 0 for all")
@@ -621,7 +666,7 @@ def event_line(entry):
         return f"context edit of {entry.get('targetId')}"
     if kind == "custom":
         return f"custom {entry.get('customType')}"
-    if kind == "message":
+    if kind in ("session", "message"):
         return ""
     return kind or "?"
 
