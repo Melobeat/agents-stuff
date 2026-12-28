@@ -15,6 +15,7 @@ child agents, a web page reader, and search over your own session history.
 | [`skills/pi-sessions/`](skills/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
 | [`skills/grill-me/`](skills/grill-me/SKILL.md) | Interview the user about a plan, design, or idea until it is settled. |
 | [`skills/skill-authoring/`](skills/skill-authoring/SKILL.md) | Create, audit, and improve Agent Skills, with validation and trigger-check scripts. |
+| [`skills/ui-visual-preview/`](skills/ui-visual-preview/SKILL.md) | Create and compare browser mockups for software UI decisions and related interface visuals. |
 
 ## Install
 
