@@ -35,6 +35,7 @@ mkdir -p ~/.pi/agent/skills ~/.agents/skills
 ln -s "$PWD/skills/pi-sessions" ~/.pi/agent/skills/pi-sessions
 ln -s "$PWD/skills/grill-me" ~/.agents/skills/grill-me
 ln -s "$PWD/skills/skill-authoring" ~/.agents/skills/skill-authoring
+ln -s "$PWD/skills/ui-mockup" ~/.agents/skills/ui-mockup
 ```
 
 Then restart pi or run `/reload`. `webfetch` needs its dependencies:
