@@ -1,12 +1,12 @@
 ---
-name: ui-visual-preview
+name: ui-mockup
 description: >-
   Create and compare browser mockups for software UI decisions and related interface visuals such as layouts, themes, components, icons, and style guides. Use when asked for a UI preview or when a software-interface choice would benefit from visual comparison; offer first unless directly requested. Not for general slides, branding, illustrations, diagrams, or nonvisual coding tasks.
 compatibility: >-
   Portable Agent Skill; interactive browser controls are host-dependent. Use a static local HTML preview when they are unavailable.
 ---
 
-# UI Visual Preview
+# UI Mockup
 
 Create local visual examples that help a user decide how an application interface or related UI asset should look. This is an exploratory design companion, not a live-app editor.
 
