@@ -22,6 +22,7 @@ The `general/` skills are agent-agnostic; the `pi/` skills rely on pi.
 | [`skills/pi/pi-sessions/`](skills/pi/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
 | [`skills/general/grill-me/`](skills/general/grill-me/SKILL.md) | Interview the user about a plan, design, or idea until it is settled. |
 | [`skills/general/skill-authoring/`](skills/general/skill-authoring/SKILL.md) | Create, audit, and improve Agent Skills, with validation and trigger-check scripts. |
+| [`skills/general/test-driven-development/`](skills/general/test-driven-development/SKILL.md) | Test-driven development: small verified red→green→refactor cycles for features, bug fixes, and legacy code. |
 | [`skills/general/ui-mockup/`](skills/general/ui-mockup/SKILL.md) | Create and compare browser mockups for software UI decisions and related interface visuals. |
 
 ## Install
@@ -35,7 +36,7 @@ other agents; some agents also read their own directory (for example
 
 ```sh
 mkdir -p ~/.agents/skills
-for skill in grill-me skill-authoring ui-mockup; do
+for skill in grill-me skill-authoring test-driven-development ui-mockup; do
   ln -s "$PWD/skills/general/$skill" ~/.agents/skills/$skill
 done
 ```
