@@ -110,7 +110,7 @@ Use a fresh context for every query so previous runs do not influence the result
 Always load the workspace copy explicitly and disable discovery so installed or neighboring skills cannot compete:
 
 ```bash
-pi -p --no-session --no-skills --mode json --skill /path/to/workspace/<skill-name> "the query" > run.jsonl
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/<skill-name> -- "the query" > run.jsonl
 ```
 
 The JSONL stream contains session events. A skill activation typically appears as a `tool_execution_start` event with `toolName` `"read"` and an `args.path` ending in `<skill-name>/SKILL.md`. Check the stream for that read, or inspect the transcript if the skill uses another mechanism.

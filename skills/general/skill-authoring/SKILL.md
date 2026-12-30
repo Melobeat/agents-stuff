@@ -108,7 +108,7 @@ From this skill's directory, run:
 python3 scripts/validate_skill.py <path-to-skill>
 ```
 
-Resolve errors. Warnings are judgment calls; fix structural ones (broken links, overlong body) unless there is a reason not to. Re-run until clean or the remaining warnings are understood. Use `--json` for machine-readable output and `--strict` to fail on warnings.
+Resolve errors. Warnings are judgment calls; fix structural ones (broken links, overlong body) unless there is a reason not to. Re-run until clean or the remaining warnings are understood. The validator checks Markdown links, reference definitions, and inline code paths; raw HTML `href`/`src` attributes are not scanned. Use `--json` for machine-readable output and `--strict` to fail on warnings.
 
 If the official `skills-ref` CLI is available, `skills-ref validate <path-to-skill>` is an optional cross-check; the bundled validator covers the same portable checks offline.
 
@@ -125,7 +125,7 @@ Pick 2–3 prompts a real user would type, including one edge case. For each:
 A quick pi run:
 
 ```bash
-pi -p --no-session --no-skills --mode json --skill <workspace-copy> "the realistic prompt"
+pi -p --no-session --no-skills --mode json --skill <workspace-copy> -- "the realistic prompt"
 ```
 
 For objective skills, compare with and without the skill when cheap. Keep results in `<skill-name>-workspace/iteration-N/`. Do not build a full benchmark unless the user wants one. Read `references/testing.md` when you need the detailed recipe, eval schema, or grading guidance.

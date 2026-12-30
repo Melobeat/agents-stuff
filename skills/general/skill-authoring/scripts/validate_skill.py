@@ -4,6 +4,11 @@
 Checks the required frontmatter, naming rules, length limits, optional field
 types, body size, and relative paths referenced from SKILL.md.
 
+Markdown links, reference definitions, and inline code paths are checked; raw
+HTML href/src attributes are not scanned. Metadata key/value types are checked
+only when PyYAML is available; the builtin fallback parser cannot inspect
+mapping entries.
+
 Exit codes:
   0  no errors (warnings are allowed unless --strict is used)
   1  validation errors, or warnings with --strict
@@ -26,6 +31,9 @@ except ImportError:
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):(?:[ \t]*(.*))?$")
 LINK_RE = re.compile(r"\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))+)\)")
+REF_DEF_RE = re.compile(
+    r"^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(<[^>\n]+>|\S+)", re.MULTILINE
+)
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 BUNDLED_DIRS = {"references", "scripts", "assets"}
 GLOB_CHARS = "*?[]<>{}"
@@ -357,23 +365,27 @@ def collect_link_targets(text: str) -> list[str]:
         target = clean_link_target(match.group(1))
         if target:
             targets.append(target)
+    for match in REF_DEF_RE.finditer(visible):
+        target = clean_link_target(match.group(1))
+        if target:
+            targets.append(target)
     return targets
 
 
 def collect_inline_paths(text: str) -> list[str]:
     targets: list[str] = []
     for _, _, span in iter_code_spans(strip_fenced_code(text)):
-        tokens = span.split()
-        if not tokens:
-            continue
-        token = tokens[0].rstrip(".,;:!?")
-        if not token or token.endswith("/"):
-            continue
-        if token.startswith(("references/", "scripts/", "assets/")):
-            targets.append(token)
-        elif token.startswith(("/", "~/")):
-            if any(segment in BUNDLED_DIRS for segment in token.split("/")):
+        for raw_token in span.split():
+            token = raw_token.rstrip(".,;:!?").strip("'\"")
+            if token.startswith("./"):
+                token = token[2:]
+            if not token or token.endswith("/"):
+                continue
+            if token.startswith(("references/", "scripts/", "assets/")):
                 targets.append(token)
+            elif token.startswith(("/", "~/")):
+                if any(segment in BUNDLED_DIRS for segment in token.split("/")):
+                    targets.append(token)
     return targets
 
 
@@ -488,8 +500,18 @@ def validate(skill_dir: Path, strict: bool = False) -> dict:
                 )
 
         metadata = data.get("metadata")
-        if metadata is not None and not isinstance(metadata, dict):
-            warnings.append("metadata should be a mapping of string keys to string values")
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                warnings.append(
+                    "metadata should be a mapping of string keys to string values"
+                )
+            elif metadata != {"__mapping__": True} and any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in metadata.items()
+            ):
+                warnings.append(
+                    "metadata should be a mapping of string keys to string values"
+                )
 
         allowed_tools = data.get("allowed-tools")
         if allowed_tools is not None and not isinstance(allowed_tools, str):

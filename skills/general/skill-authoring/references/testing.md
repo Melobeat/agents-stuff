@@ -82,21 +82,21 @@ Run each case in its own fresh session — sequentially, or in parallel if your 
 With the skill:
 
 ```bash
-pi -p --no-session --no-skills --mode json --skill /path/to/workspace/csv-analyzer "the test prompt" \
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/csv-analyzer -- "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/with_skill/run.jsonl
 ```
 
 Baseline without the skill:
 
 ```bash
-pi -p --no-session --no-skills --mode json "the test prompt" \
+pi -p --no-session --no-skills --mode json -- "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/without_skill/run.jsonl
 ```
 
 For an existing skill, point the baseline at the pre-edit snapshot:
 
 ```bash
-pi -p --no-session --no-skills --mode json --skill /path/to/workspace/skill-snapshot/csv-analyzer "the test prompt" \
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/skill-snapshot/csv-analyzer -- "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/old_skill/run.jsonl
 ```
 

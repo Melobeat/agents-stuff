@@ -45,7 +45,7 @@ Optional portable fields:
 - `metadata` — map of string keys to string values for extra descriptive information.
 - `allowed-tools` — space-separated tool list; clients interpret tool names and permission semantics differently.
 
-Keep frontmatter to these fields unless a specific client extension is required. Non-core extensions (for example `disable-model-invocation`) are not portable; other clients may ignore or reject them. The validator warns on unknown fields.
+Keep frontmatter to these fields unless a specific client extension is required. Non-core extensions (for example `disable-model-invocation`) are not portable; other clients may ignore or reject them. The validator warns on unknown fields but accepts `disable-model-invocation` as a known client extension without warning.
 
 ## Choose the shape
 
@@ -261,7 +261,7 @@ Bundle a script when the agent would otherwise reimplement the same logic, or wh
 - **Safe by default:** support `--dry-run` for destructive or stateful operations; require explicit confirmation flags where appropriate.
 - **Bounded output:** default to a summary or a reasonable limit; support `--output` or pagination for large results.
 - **Meaningful exit codes:** distinguish usage errors, missing input, and runtime failures; document them in `--help`.
-- **Invoke through the interpreter:** `python3 scripts/foo.py`, `bash scripts/foo.sh`, `node scripts/foo.js`. Do not rely on executable bits.
+- **Invoke through the interpreter:** `python3 scripts/<script>.py`, `bash scripts/<script>.sh`, `node scripts/<script>.js`. Do not rely on executable bits.
 
 Test the script directly before documenting it. If it needs a fixture, put the fixture in `assets/` or document how to create it.
 

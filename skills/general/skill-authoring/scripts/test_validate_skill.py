@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_skill
@@ -74,6 +75,42 @@ class FrontmatterParserTests(unittest.TestCase):
         self.assertEqual(data["description"].strip(), "line one\n---\nline two")
         self.assertEqual(data["license"], "MIT")
 
+    def test_metadata_values_checked_when_yaml_available(self):
+        class FakeYaml:
+            def __init__(self, parsed):
+                self.parsed = parsed
+
+            def safe_load(self, _text):
+                return self.parsed
+
+        text = (
+            "---\nname: skill\ndescription: Good.\n"
+            "metadata:\n  author: 123\n---\n# Body\n"
+        )
+        invalid = FakeYaml(
+            {
+                "name": "skill",
+                "description": "Good.",
+                "metadata": {"author": 123},
+            }
+        )
+        with mock.patch.object(validate_skill, "_yaml", invalid):
+            result = validate_text(text)
+        self.assertTrue(
+            any("metadata" in warning for warning in result["warnings"])
+        )
+
+        valid = FakeYaml(
+            {
+                "name": "skill",
+                "description": "Good.",
+                "metadata": {"author": "tester"},
+            }
+        )
+        with mock.patch.object(validate_skill, "_yaml", valid):
+            result = validate_text(text)
+        self.assertEqual(result["warnings"], [])
+
     def test_nested_plain_scalar_and_collection_types(self):
         data, _, errors = parse(
             "---\nname: skill\ndescription:\n  first\n  second\n---\n# Body\n"
@@ -123,11 +160,85 @@ class ReferenceValidationTests(unittest.TestCase):
                 marker,
             )
 
-    def test_inline_path_with_arguments_uses_first_token(self):
+    def test_inline_path_with_arguments_is_checked(self):
         result = validate_files(
             {
                 "SKILL.md": VALID_SKILL + "Run `scripts/run.sh --flag`.\n",
                 "scripts/run.sh": "#!/bin/sh\n",
+            }
+        )
+        self.assertEqual(result["warnings"], [])
+
+    def test_interpreter_invoked_script_paths_are_checked(self):
+        missing = {
+            "Run `python3 scripts/missing.py`.\n": [
+                "referenced path not found: scripts/missing.py"
+            ],
+            "Run `bash scripts/missing.sh`.\n": [
+                "referenced path not found: scripts/missing.sh"
+            ],
+            "Run `node scripts/missing.js`.\n": [
+                "referenced path not found: scripts/missing.js"
+            ],
+            "Run `./scripts/missing.sh`.\n": [
+                "referenced path not found: scripts/missing.sh"
+            ],
+            "Run `python3 scripts/a.py` and `bash scripts/b.sh`.\n": [
+                "referenced path not found: scripts/a.py",
+                "referenced path not found: scripts/b.sh",
+            ],
+        }
+        for snippet, expected in missing.items():
+            with self.subTest(snippet=snippet):
+                result = validate_files({"SKILL.md": VALID_SKILL + snippet})
+                self.assertEqual(result["warnings"], expected)
+
+        result = validate_files(
+            {
+                "SKILL.md": VALID_SKILL
+                + "Run `python3 scripts/run.py` and `bash scripts/run.sh`.\n",
+                "scripts/run.py": "",
+                "scripts/run.sh": "#!/bin/sh\n",
+            }
+        )
+        self.assertEqual(result["warnings"], [])
+
+    def test_reference_style_link_definitions_are_checked(self):
+        result = validate_files(
+            {
+                "SKILL.md": VALID_SKILL
+                + "Read [guide][g] and [other][o].\n\n"
+                "[g]: references/guide.md \"Title\"\n"
+                "[o]: <references/guide(1).md>\n",
+                "references/guide.md": "# Guide\n",
+                "references/guide(1).md": "# Guide\n",
+            }
+        )
+        self.assertEqual(result["warnings"], [])
+
+        result = validate_files(
+            {
+                "SKILL.md": VALID_SKILL
+                + "Read [guide][g].\n\n[g]: references/missing.md\n"
+            }
+        )
+        self.assertEqual(
+            result["warnings"],
+            ["referenced path not found: references/missing.md"],
+        )
+
+        result = validate_files(
+            {
+                "SKILL.md": VALID_SKILL
+                + "```\n[g]: references/missing.md\n```\n"
+            }
+        )
+        self.assertEqual(result["warnings"], [])
+
+        result = validate_files(
+            {
+                "SKILL.md": VALID_SKILL
+                + "Text[^1].\n\n[^1]: A footnote.\n"
             }
         )
         self.assertEqual(result["warnings"], [])
