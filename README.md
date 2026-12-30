@@ -1,7 +1,11 @@
 # agents-stuff
 
-Local [pi](https://github.com/earendil-works/pi) extensions and skills: isolated
-child agents, a web page reader, and search over your own session history.
+Local coding-agent tooling and portable Agent Skills: isolated child agents,
+a web page reader, and search over your own session history.
+
+## Extensions
+
+These are [pi](https://github.com/earendil-works/pi) extensions:
 
 | Path | Extension |
 |---|---|
@@ -10,14 +14,42 @@ child agents, a web page reader, and search over your own session history.
 
 ## Skills
 
+Agent Skills are portable across agents that support the Agent Skills format.
+The `general/` skills are agent-agnostic; the `pi/` skills rely on pi.
+
 | Path | Skill |
 |---|---|
-| [`skills/pi-sessions/`](skills/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
-| [`skills/grill-me/`](skills/grill-me/SKILL.md) | Interview the user about a plan, design, or idea until it is settled. |
-| [`skills/skill-authoring/`](skills/skill-authoring/SKILL.md) | Create, audit, and improve Agent Skills, with validation and trigger-check scripts. |
-| [`skills/ui-mockup/`](skills/ui-mockup/SKILL.md) | Create and compare browser mockups for software UI decisions and related interface visuals. |
+| [`skills/pi/pi-sessions/`](skills/pi/pi-sessions/SKILL.md) | Search and traverse past pi session history: find sessions by topic/project/date, outline a transcript, read a bounded message range, and get the resume or fork command. |
+| [`skills/general/grill-me/`](skills/general/grill-me/SKILL.md) | Interview the user about a plan, design, or idea until it is settled. |
+| [`skills/general/skill-authoring/`](skills/general/skill-authoring/SKILL.md) | Create, audit, and improve Agent Skills, with validation and trigger-check scripts. |
+| [`skills/general/ui-mockup/`](skills/general/ui-mockup/SKILL.md) | Create and compare browser mockups for software UI decisions and related interface visuals. |
 
 ## Install
+
+### Skills
+
+Install skills by linking each skill folder into your agent's personal skills
+directory. `~/.agents/skills/` is a shared discovery location used by pi and
+other agents; some agents also read their own directory (for example
+`~/.claude/skills/` or `~/.codex/skills/`).
+
+```sh
+mkdir -p ~/.agents/skills
+for skill in grill-me skill-authoring ui-mockup; do
+  ln -s "$PWD/skills/general/$skill" ~/.agents/skills/$skill
+done
+```
+
+Pi-specific skills go in pi's own skills directory:
+
+```sh
+mkdir -p ~/.pi/agent/skills
+ln -s "$PWD/skills/pi/pi-sessions" ~/.pi/agent/skills/pi-sessions
+```
+
+Then restart your agent or reload its skills.
+
+### Extensions
 
 Pi loads extensions from `~/.pi/agent/extensions/`. Link the directories from
 the repo root so edits here take effect in pi:
@@ -27,27 +59,18 @@ ln -s "$PWD/pi-extensions/subagents" ~/.pi/agent/extensions/subagents
 ln -s "$PWD/pi-extensions/webfetch"  ~/.pi/agent/extensions/webfetch
 ```
 
-Pi discovers personal skills in `~/.pi/agent/skills/` and `~/.agents/skills/`. Link
-the skill folders the same way:
-
-```sh
-mkdir -p ~/.pi/agent/skills ~/.agents/skills
-ln -s "$PWD/skills/pi-sessions" ~/.pi/agent/skills/pi-sessions
-ln -s "$PWD/skills/grill-me" ~/.agents/skills/grill-me
-ln -s "$PWD/skills/skill-authoring" ~/.agents/skills/skill-authoring
-ln -s "$PWD/skills/ui-mockup" ~/.agents/skills/ui-mockup
-```
-
 Then restart pi or run `/reload`. `webfetch` needs its dependencies:
 
 ```sh
 cd pi-extensions/webfetch && npm install
 ```
 
-Requires pi and Node with native TypeScript type stripping (Node 24+ is known
-to work; tests use `node --test`).
+Pi extensions require pi. Node with native TypeScript type stripping is needed
+for the extensions and tests (Node 24+ is known to work; tests use `node --test`).
 
 ## Usage
+
+Pi extensions:
 
 - `subagent` — spawn one or more tasks; each carries a role (or `agent` name),
   a task, and a required `context` brief. `subagent_control` lists, waits,
@@ -58,7 +81,7 @@ to work; tests use `node --test`).
 
 Details, parameters, and caveats are in each subdirectory's README.
 
-## Config
+## Extension config
 
 - Subagents: `~/.pi/agent/subagents.json` (concurrency, budgets, model
   allowlist). Agent definitions in `~/.pi/agent/agents/*.md`, project ones in
@@ -66,7 +89,7 @@ Details, parameters, and caveats are in each subdirectory's README.
 - Webfetch: `PI_WEBFETCH_ALLOW_PRIVATE=1` to reach a local dev server,
   `PI_WEBFETCH_USER_AGENT` to change the user agent.
 
-## Tests
+## Extension tests
 
 ```sh
 cd pi-extensions/subagents && npm test
