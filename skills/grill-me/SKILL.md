@@ -1,6 +1,6 @@
 ---
 name: grill-me
-description: Interview the user thoroughly about a plan, design, or idea until you reach shared understanding. Use when the user says "grill me", asks to stress-test or poke holes in a plan, wants a devil's advocate on a design or approach, wants their assumptions challenged, or asks "what am I missing?" before committing. Do not use for code review, debugging, or implementing a plan that is already settled.
+description: Interview the user thoroughly about a plan, design, or idea until you reach shared understanding. Use when the user says "grill me", asks you to interview them about a plan or design, asks to stress-test or poke holes in a plan, wants a devil's advocate on a design or approach, wants their assumptions challenged, or asks "what am I missing?" about a plan or design before committing. Do not use for code review, debugging, or implementing a plan that is already settled.
 ---
 
 # Grill me
@@ -21,7 +21,7 @@ Useful branches to look for: outcome, users, constraints, failure modes, rollout
 
 ## Ask a round
 
-Number every question, give it a short title, and attach your recommended answer:
+Number every question, give it a short title, and attach your recommended answer (if options are genuinely tied, pick one and say why). Keep the numbering running across rounds so earlier questions can be cited. Format a round like this:
 
 ```
 ❓ **Q1 — Should booking get its own route?**: The account page is already crowded. A separate route keeps the flow focused.
@@ -39,13 +39,11 @@ Phrase binary questions as proposals, so that answering "yes" accepts your recom
 
 Keep each reason to one or two sentences. The point is to make the decision easy to accept or reject, not to write an essay.
 
-Pick one recommended answer. If two options are genuinely tied, say which you would choose and why; do not answer with a shortlist.
-
 Ask the smallest round that covers the frontier. If a round would run past roughly eight questions, split it by branch and say which branch you are taking first. The branches are independent, so the order does not matter. This is a readability limit, not a cap on the session.
 
 At the end of the round, list the branches you are holding for later and why. This shows the user the map without asking dependent questions early.
 
-Your recommendation is a proposal, not a decision; do not start implementing while questions remain.
+Your recommendation is a proposal, not a decision.
 
 ## Find facts; do not ask for them
 
@@ -61,6 +59,7 @@ Only ask the user for **decisions, preferences, constraints, and context that is
 - **The user asks you to decide**: give a recommendation and the reason, then ask them to confirm or reject it. Do not silently decide.
 - **The user asks to go one at a time**: switch to one question per turn, with a recommendation each time, until they ask for rounds again.
 - **A round comes back partly answered**: unanswered questions stay on the frontier; re-ask them in the next round, briefly marked still open. Only drop one if the user explicitly defers or rejects it.
+- **An accepted recommendation hides an assumption**: note it, so it appears under **Assumptions** in the final summary.
 - **A question can only be answered by seeing or feeling something** (a layout, an interaction, a tone): stop grilling. Propose a throwaway prototype or a concrete example, then resume once they have something to react to.
 
 ## Scope
@@ -88,11 +87,3 @@ Then ask the user to confirm the understanding is shared. Do not implement, writ
 - **Answering your own questions.** If the user is slow to reply, wait. An agent that fills in decisions has broken the skill.
 - **Interview theater.** Forty questions that do not change the outcome are worse than five that do. Ask what would change the decision.
 - **Passive agreement.** If the user says "agreed" to everything, ask them to pick the decision they are least sure about and defend it.
-
-## It's working if
-
-- The user pushes back on at least one recommendation
-- Later rounds ask questions the first round could not have asked
-- You looked something up instead of asking
-- The user ends up somewhere they did not expect
-- They could defend each decision to someone who was not there
