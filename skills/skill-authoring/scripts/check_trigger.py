@@ -12,15 +12,17 @@ Queries file format (a list, or an object with a "queries" list):
   ]
 
 Exit codes:
-  0  every query met the threshold
-  1  at least one query missed the threshold
-  2  usage or configuration error
+  0  every query passed
+  1  at least one query failed (threshold miss or run error)
+  2  usage or configuration error, or no pi run completed at all
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -71,10 +73,34 @@ def load_queries(path: Path) -> list[dict]:
         should_trigger = item.get("should_trigger")
         if not isinstance(query, str) or not query.strip():
             raise ValueError(f"query {index} is missing a non-empty 'query' string")
+        if query.startswith("@"):
+            raise ValueError(
+                f"query {index} starts with '@', which pi treats as a file argument; "
+                "rewrite the prompt without a leading '@'"
+            )
         if not isinstance(should_trigger, bool):
             raise ValueError(f"query {index} is missing a boolean 'should_trigger'")
         queries.append({"query": query, "should_trigger": should_trigger})
     return queries
+
+
+def iter_arg_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from iter_arg_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from iter_arg_strings(item)
+
+
+def string_mentions_skill(value: str, skill_name: str) -> bool:
+    pattern = (
+        rf"(?<![A-Za-z0-9_.-]){re.escape(skill_name)}[/\\]SKILL\.md"
+        rf"(?![A-Za-z0-9_.-])"
+    )
+    return re.search(pattern, value) is not None
 
 
 def event_mentions_skill(event: dict, skill_file: Path, skill_name: str) -> bool:
@@ -92,27 +118,18 @@ def event_mentions_skill(event: dict, skill_file: Path, skill_name: str) -> bool
         except (OSError, RuntimeError):
             pass
 
-    serialized = json.dumps(args, ensure_ascii=False)
-    return (
-        str(skill_file) in serialized
-        or f"{skill_name}/SKILL.md" in serialized
-        or f"{skill_name}\\SKILL.md" in serialized
+    return any(
+        string_mentions_skill(text, skill_name) for text in iter_arg_strings(args)
     )
 
 
-def run_once(
+def build_command(
     pi_command: str,
     skill_dir: Path,
-    skill_file: Path,
-    skill_name: str,
     query: str,
     model: str | None,
-    thinking: str,
-    timeout: int,
-    transcript_dir: Path,
-    index: int,
-    run: int,
-) -> tuple[bool, str | None]:
+    thinking: str | None,
+) -> list[str]:
     command = [
         pi_command,
         "-p",
@@ -122,12 +139,29 @@ def run_once(
         str(skill_dir),
         "--mode",
         "json",
-        "--thinking",
-        thinking,
     ]
+    if thinking:
+        command.extend(["--thinking", thinking])
     if model:
         command.extend(["--model", model])
-    command.append(query)
+    command.extend(["--", query])
+    return command
+
+
+def run_once(
+    pi_command: str,
+    skill_dir: Path,
+    skill_file: Path,
+    skill_name: str,
+    query: str,
+    model: str | None,
+    thinking: str | None,
+    timeout: int,
+    transcript_dir: Path,
+    index: int,
+    run: int,
+) -> tuple[bool, str | None]:
+    command = build_command(pi_command, skill_dir, query, model, thinking)
 
     transcript = transcript_dir / f"query-{index:02d}-run-{run}.jsonl"
     try:
@@ -137,6 +171,7 @@ def run_once(
             text=True,
             timeout=timeout,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         transcript.write_text("", encoding="utf-8")
@@ -202,7 +237,9 @@ def main(argv: list[str] | None = None) -> int:
             "Examples:\n"
             "  python3 scripts/check_trigger.py queries.json --skill ./my-skill\n"
             "  python3 scripts/check_trigger.py queries.json --skill ./my-skill --runs 3\n"
-            "  python3 scripts/check_trigger.py queries.json --skill ./my-skill --dry-run"
+            "  python3 scripts/check_trigger.py queries.json --skill ./my-skill --dry-run\n\n"
+            "Exit codes: 0 all queries passed, 1 one or more queries failed, "
+            "2 usage or configuration error (including no run completing)"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -234,9 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="model to use for the nested pi runs")
     parser.add_argument(
         "--thinking",
-        default="off",
+        default=None,
         choices=["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-        help="thinking level for the nested pi runs (default: off)",
+        help="thinking level for nested pi runs (default: use pi's configured level)",
     )
     parser.add_argument("--json", action="store_true", help="print a JSON summary")
     parser.add_argument(
@@ -252,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="print each pi command before running it",
+        help="print progress for each run as it starts",
     )
     args = parser.parse_args(argv)
 
@@ -271,33 +308,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    pi_command = shutil.which("pi")
-    if not pi_command:
-        print("Error: 'pi' was not found on PATH", file=sys.stderr)
-        return 2
     if args.dry_run:
         pi_command = "pi"
+    else:
+        pi_command = shutil.which("pi")
+        if not pi_command:
+            print("Error: 'pi' was not found on PATH", file=sys.stderr)
+            return 2
 
     skill_name = skill_dir.name
     if args.dry_run:
         for index, item in enumerate(queries, start=1):
-            command = [
-                pi_command,
-                "-p",
-                "--no-session",
-                "--no-skills",
-                "--skill",
-                str(skill_dir),
-                "--mode",
-                "json",
-                "--thinking",
-                args.thinking,
-            ]
-            if args.model:
-                command.extend(["--model", args.model])
-            command.append(item["query"])
+            command = build_command(
+                pi_command, skill_dir, item["query"], args.model, args.thinking
+            )
             print(f"# query {index}: should_trigger={str(item['should_trigger']).lower()}")
-            print(" ".join(json.dumps(part) if " " in part else part for part in command))
+            print(" ".join(shlex.quote(part) for part in command))
         return 0
 
     transcript_root = Path(tempfile.mkdtemp(prefix="skill-trigger-"))
@@ -330,15 +356,13 @@ def main(argv: list[str] | None = None) -> int:
                 elif error:
                     errors.append(error)
             completed_runs = args.runs - len(errors)
-            rate = triggers / completed_runs if completed_runs else 0.0
-            if completed_runs == 0:
-                passed = False
-            else:
-                passed = (
-                    rate >= args.threshold
-                    if item["should_trigger"]
-                    else rate < args.threshold
-                )
+            rate = triggers / args.runs
+            complete = completed_runs == args.runs
+            passed = complete and (
+                rate >= args.threshold
+                if item["should_trigger"]
+                else rate < args.threshold
+            )
             results.append(
                 {
                     "query": item["query"],
@@ -356,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(transcript_root, ignore_errors=True)
 
     passed_count = sum(1 for item in results if item["passed"])
+    completed_total = sum(item["completed_runs"] for item in results)
     result = {
         "skill": str(skill_dir),
         "runs": args.runs,
@@ -374,6 +399,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print_human(result)
 
+    if completed_total == 0:
+        print(
+            "Error: no pi run completed; check pi, model, and authentication settings",
+            file=sys.stderr,
+        )
+        return 2
     return 0 if passed_count == len(results) else 1
 
 

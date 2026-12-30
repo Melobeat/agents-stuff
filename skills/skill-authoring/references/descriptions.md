@@ -1,6 +1,6 @@
 # Writing and tuning descriptions
 
-The `description` field is the only part of a skill the agent sees before deciding whether to load it. It carries the entire triggering burden: if it does not convey when the skill is useful, the body will never be read.
+The `description` field is usually the only part of a skill the agent sees before deciding whether to load it, so it carries the triggering burden: if it does not convey when the skill is useful, the body may never be read. Some clients hide descriptions in their initial skill list (Codex CLI since 0.176.0 shows only names and locations by default), so the skill name must carry task meaning too — prefer `write-release-notes` over `release`.
 
 The commands below use pi. The loop is client-agnostic; substitute your agent's fresh-session command where needed.
 
@@ -11,7 +11,7 @@ The commands below use pi. The loop is client-agnostic; substitute your agent's 
 - Include concrete nouns, verbs, file types, and synonyms a user might type.
 - Cover indirect cases: the user may not name the domain or the tool.
 - State boundaries for likely near-misses.
-- Stay under 1,024 characters.
+- Stay within the length limit.
 - Avoid summarizing the workflow; an agent may follow the summary instead of reading the body.
 
 A useful shape:
@@ -20,6 +20,17 @@ A useful shape:
 <What it does>. Use when <situations, intents, keywords, indirect cases>.
 <Optional: boundaries, what it does not do, or when another skill is better>.
 ```
+
+## Treat the description as a pointer
+
+The description does not contain the skill; it routes the agent to it. Its wording, not its length, decides whether a task reaches the body.
+
+- Front-load the strongest trigger: the noun, verb, file type, or symptom a user is most likely to type.
+- Give each distinct branch of work one trigger phrase. Synonyms that rename the same branch are that branch written twice — pick the word users actually say.
+- Describe the user's intent or symptom, not the skill's internal structure or a feature list.
+- Keep one clause for what the skill does, then spend the space on when to use it. Major clients and specs expect both.
+- Do not summarize the workflow; an agent may follow the summary instead of reading the body.
+- Do not repeat identity or instructions the body already carries. A task-bearing name is a second pointer for clients that hide descriptions.
 
 ## Examples
 
@@ -96,35 +107,25 @@ Use a fresh context for every query so previous runs do not influence the result
 
 ### With pi
 
+Always load the workspace copy explicitly and disable discovery so installed or neighboring skills cannot compete:
+
 ```bash
-pi -p --no-session --mode json "the query" > run.jsonl
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/<skill-name> "the query" > run.jsonl
 ```
 
 The JSONL stream contains session events. A skill activation typically appears as a `tool_execution_start` event with `toolName` `"read"` and an `args.path` ending in `<skill-name>/SKILL.md`. Check the stream for that read, or inspect the transcript if the skill uses another mechanism.
 
-If the skill is not in a default directory, make it available explicitly:
-
-```bash
-pi -p --no-session --mode json --skill /path/to/skill "the query"
-```
-
-If other skills could compete, disable discovery and load only the target:
-
-```bash
-pi -p --no-session --no-skills --skill /path/to/skill --mode json "the query"
-```
-
 Use the same model the user will use. Trigger behavior varies across models.
 
-For a batch check, use the bundled script:
+For a batch check, use the bundled script with the same workspace copy:
 
 ```bash
-python3 scripts/check_trigger.py queries.json --skill /path/to/skill --runs 3
+python3 scripts/check_trigger.py queries.json --skill /path/to/workspace/<skill-name> --runs 3
 ```
 
-It runs each query in a fresh `pi -p` session with only the target skill loaded, detects whether the session read `SKILL.md`, and reports per-query trigger rates. Use `--dry-run` first to inspect the commands, and `--json` for a machine-readable summary. Each run is a full model call, so start with a small query set.
+It runs each query in a fresh `pi -p` session with only the target skill loaded, detects whether the session read `SKILL.md`, and reports per-query trigger rates. Use `--dry-run` first to inspect the commands, and `--json` for a machine-readable summary. Each run is a full model call, so start with a small query set. By default the script omits `--thinking` so pi uses its configured level; pass `--thinking <level>` (for example `off`) to override it. A failed run fails its query rather than being skipped. Queries cannot start with `@` because pi treats that as a file argument.
 
-Run each query 3 times and compute a trigger rate. A should-trigger query passes when its rate is above 0.5; a should-not-trigger query passes when its rate is below 0.5. Simple, one-step requests may not trigger any skill because the agent can handle them directly; prefer substantive prompts.
+Run each query 3 times and compute a trigger rate. A should-trigger query passes when its rate is at least the threshold (default 0.5); a should-not-trigger query passes when its rate is below it. Simple, one-step requests may not trigger any skill because the agent can handle them directly; prefer substantive prompts.
 
 ### Without automation
 
@@ -140,7 +141,7 @@ Run the query in a fresh session, then check whether the agent read `SKILL.md` o
    - Negatives fail: add boundaries, state what the skill does not do, or distinguish it from the adjacent capability.
    - Do not add exact keywords from failed queries. Find the general category they represent.
    - If incremental edits stall, try a structurally different description.
-5. **Check the length** after every revision. Descriptions tend to grow past 1,024 characters.
+5. **Check the length** after every revision. Descriptions tend to grow past the length limit.
 6. **Repeat** until the train set passes or improvement stops. About five iterations is usually enough.
 7. **Select by validation pass rate**, not by which revision came last. An earlier description may generalize better.
 8. **Sanity-check** with 5–10 fresh queries that were never part of the optimization set.
@@ -150,7 +151,9 @@ Run the query in a fresh session, then check whether the agent read `SKILL.md` o
 - [ ] What the skill does and when to use it are both present.
 - [ ] Indirect triggers and synonyms are included.
 - [ ] Near-miss boundaries are stated where ambiguity is likely.
-- [ ] The description is under 1,024 characters.
+- [ ] The strongest trigger is front-loaded; each distinct branch has one trigger phrase.
+- [ ] The skill name carries task meaning for clients that hide descriptions.
+- [ ] The description is within the length limit.
 - [ ] It does not summarize the workflow in a way that replaces reading the body.
 - [ ] It was tested on realistic queries, including near-misses.
 - [ ] Revisions generalize; they are not keyword patches for individual failures.

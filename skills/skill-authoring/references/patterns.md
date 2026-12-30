@@ -29,7 +29,23 @@ description: <What it does>. Use when <specific situations, including indirect o
 <Short template or a pointer to a template in assets/.>
 ```
 
-The frontmatter is the only part every client must parse. Keep it valid and portable: `name`, `description`, and only the optional fields you need.
+The frontmatter is the only part every client must parse. Keep it valid and portable; see below.
+
+## Portable frontmatter
+
+Required fields:
+
+- `name` — at most 64 characters; lowercase letters, digits, and single hyphens; match the parent folder name.
+- `description` — at most 1,024 characters; what the skill does plus when to use it (see `references/descriptions.md`).
+
+Optional portable fields:
+
+- `license` — license name or short reference.
+- `compatibility` — at most 500 characters; environment or dependency requirements.
+- `metadata` — map of string keys to string values for extra descriptive information.
+- `allowed-tools` — space-separated tool list; clients interpret tool names and permission semantics differently.
+
+Keep frontmatter to these fields unless a specific client extension is required. Non-core extensions (for example `disable-model-invocation`) are not portable; other clients may ignore or reject them. The validator warns on unknown fields.
 
 ## Choose the shape
 
@@ -41,7 +57,16 @@ The frontmatter is the only part every client must parse. Keep it valid and port
 | Output template or boilerplate to fill | `assets/` |
 | Multiple domains or platforms | `references/<variant>.md`, selected from `SKILL.md` |
 
-Keep `SKILL.md` under roughly 500 lines / 5,000 tokens. If it grows, split by task phase or variant. Do not split into `intro.md`, `tips.md`, `notes.md` — that forces the agent to load several files for one job.
+Keep `SKILL.md` under roughly 500 lines / 5,000 tokens / 20,000 bytes. If it grows, split by task phase or variant. Do not split into `intro.md`, `tips.md`, `notes.md` — that forces the agent to load several files for one job.
+
+## Invocation mode
+
+Default to model-invoked: the description stays in context so the agent can find the skill automatically.
+
+- Use `disable-model-invocation: true` for a skill the human deliberately runs, such as a checklist, audit, or release playbook. It is hidden from automatic selection and adds no description load, but relies on the human remembering `/skill:<name>`. Keep the required `description`.
+- Split into separate skills when one part should trigger automatically and another should be explicit-only, or when each part has its own trigger word.
+- When user-invoked skills multiply, add a small model-invoked router that maps user intent to the right skill. Keep it a short index; do not add one for only a few skills.
+- `disable-model-invocation` is not part of the portable frontmatter core; other clients may ignore it. Check the target client before relying on it.
 
 ## Scope
 
@@ -67,7 +92,7 @@ Three levels:
 
 Rules that keep disclosure useful:
 
-- Tell the agent *when* to open each file, not just that it exists: "Read `references/api-errors.md` if a request returns a non-2xx status."
+- Tell the agent *when* to open each file, not just that it exists: "Read `references/<topic>.md` if a request returns a non-2xx status."
 - Keep references one level deep from `SKILL.md`. Avoid chains of references that require several reads to find the answer.
 - Keep each reference focused. For files over ~300 lines, add a short table of contents.
 - Scripts can run without loading their source. Document usage in `SKILL.md`; the agent does not need to read the implementation unless it is debugging.
@@ -107,6 +132,46 @@ silently shift local timestamps by the server's offset.
 ```
 
 Reserve MUST/NEVER for genuine invariants or destructive operations.
+
+### Discipline skills
+
+For behavior-enforcement skills (ordering rules, safety habits, style constraints), the agent often knows the rule and talks itself out of it. Match the exact failure you observed, and make the moment of temptation visible. Absolute rules are appropriate when the action is unsafe or fragile; still explain why when possible.
+
+```markdown
+## Red flags
+
+- "This change is too small for tests." Write the failing test first.
+- "I'll update the docs later." Update them in the same change.
+
+| Rationalization | What to do instead |
+|---|---|
+| "This is a simple cleanup, no review needed." | Run the review before finishing. |
+| "I'll check the output after the next change." | Check the output now; fix it before continuing. |
+```
+
+- **Failure-form matching:** quote the rationalization or behavior from a real transcript, not a generic warning.
+- **Red flags:** list the thoughts or shortcuts that appear right before a violation, with the required action.
+- **Rationalization table:** pair each common excuse with a short rebuttal and replacement action.
+- **Pressure test:** check the rule under time, simplicity, or sunk-cost pressure; see `references/testing.md` for pressure-test design.
+
+Do not add rationalization tables to ordinary workflow skills; they become noise the agent skips.
+
+### Prune and frame instructions
+
+Apply these checks to every sentence you draft:
+
+- **No-op test:** ask what behavior changes if the sentence is removed, relative to the model's default. If nothing changes, delete the whole sentence; do not trim words. When unsure, run the document and compare.
+- **Delete cached facts:** do not restate what the agent can cheaply inspect (file listings, command help, current values). Point to the environment or command instead.
+- **Prompt the desired behavior:** describe what to do rather than what to avoid; prohibitions can drag the forbidden behavior into context. Keep a prohibition only as a hard guardrail or a discipline rule that cannot be stated positively.
+- **End each step on a done-condition:** make it checkable, such as "all tests pass" or "the output has three sections." Vague bounds invite premature completion. Hide later steps only across a real context boundary.
+
+```markdown
+<!-- Before: prohibitions and vague bounds -->
+Do not write vague assertions. Avoid making the report too long. Make sure everything is accurate.
+
+<!-- After: positive actions and checkable bounds -->
+For each assertion, name the observable output it checks. Use the three-section report template. Before finishing, re-read each number against the source CSV.
+```
 
 ### Provide a default, not a menu
 
@@ -210,25 +275,9 @@ Test the script directly before documenting it. If it needs a fixture, put the f
 | One skill covering twenty domains | Split by domain or use variant references |
 | A reference dump with no when-to-read guidance | Conditional pointers from `SKILL.md` |
 | A script that prompts for input | Flags, environment variables, or stdin |
-| A wall of MUST/NEVER rules | Explain why; reserve MUSTs for fragile invariants |
-| Duplicating `SKILL.md` content in references | One source of truth, referenced from the other |
-| Optimizing against two test prompts | Generalize from the underlying failure |
-| Name that differs from the folder | Match them for portability |
 | Undeclared dependency | `compatibility`, `--help`, or an inline dependency block |
 | Absolute paths to bundled files | Paths relative to the skill directory |
-| A skill that was never loaded | Run at least one realistic prompt with it |
 
 ## Quality gate
 
-Before calling a skill done:
-
-- [ ] `name` matches the folder and follows the naming rules.
-- [ ] `description` says what it does and when to use it, includes indirect triggers, and is under 1,024 characters.
-- [ ] The body starts with the shortest correct path; generic filler is removed.
-- [ ] Every referenced file exists and has a condition for when to read it.
-- [ ] Scripts are tested, non-interactive, and documented.
-- [ ] Gotchas cover the non-obvious failure modes found during research or testing.
-- [ ] A validation step tells the agent how to check its work.
-- [ ] The validator passes; remaining warnings are understood.
-- [ ] The skill was tested on 2–3 realistic prompts.
-- [ ] No secrets, credentials, or personal data are bundled.
+Before calling a skill done, run the workflow checklist in `SKILL.md`; the validator and realistic test prompts are the final gates.

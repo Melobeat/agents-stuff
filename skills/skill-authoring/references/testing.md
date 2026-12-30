@@ -49,14 +49,15 @@ Not everything needs an assertion. Use human review for qualities that are hard 
 
 ## Workspace layout
 
-Keep results outside the skill directory, in a sibling workspace:
+Keep the working copy, test cases, and results outside every skill discovery root (`~/.agents/skills/`, `.agents/skills/`, `~/.pi/agent/skills/`, `.pi/skills/`) and outside the installed skill directory. For example:
 
 ```text
-csv-analyzer/
-└── evals/
-    └── evals.json
-
 csv-analyzer-workspace/
+├── csv-analyzer/              # working copy: edit and test this
+│   └── evals/
+│       └── evals.json
+├── skill-snapshot/
+│   └── csv-analyzer/          # pre-edit copy (existing skills only)
 └── iteration-1/
     ├── eval-top-months-chart/
     │   ├── with_skill/
@@ -70,44 +71,40 @@ csv-analyzer-workspace/
     └── benchmark.json
 ```
 
-When improving an existing skill, snapshot it before editing and use `old_skill/` instead of `without_skill/`:
-
-```bash
-cp -r /path/to/skill /path/to/workspace/iteration-1/skill-snapshot
-```
+When improving an existing skill, copy the original to `skill-snapshot/<skill-name>/` before editing and use `old_skill/` instead of `without_skill/`. Keep the installed skill untouched until the final installation; the workspace copy is the only one you edit.
 
 Every run should start with a clean context. Do not reuse a session that has already seen the test or the skill-development discussion. In pi, `--no-session` gives each run its own ephemeral session.
 
 ## Running with pi
 
-Pi has no subagents. Run cases sequentially in fresh print-mode sessions, or run a few in parallel if rate limits allow.
+Run each case in its own fresh session — sequentially, or in parallel if your client supports subagents (keep one fresh context per case). Always pass `--no-skills` so auto-discovered skills cannot contaminate a run, and point `--skill` at the workspace copy.
 
 With the skill:
 
 ```bash
-pi -p --no-session --mode json --skill /path/to/skill "the test prompt" \
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/csv-analyzer "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/with_skill/run.jsonl
 ```
-
-If the skill is already auto-discovered, you can omit `--skill`. To avoid other skills competing, add `--no-skills` and load only the target.
 
 Baseline without the skill:
 
 ```bash
-pi -p --no-session --mode json "the test prompt" \
+pi -p --no-session --no-skills --mode json "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/without_skill/run.jsonl
 ```
 
-For an existing skill, point the baseline at the snapshot:
+For an existing skill, point the baseline at the pre-edit snapshot:
 
 ```bash
-pi -p --no-session --mode json --skill /path/to/workspace/iteration-1/skill-snapshot "the test prompt" \
+pi -p --no-session --no-skills --mode json --skill /path/to/workspace/skill-snapshot/csv-analyzer "the test prompt" \
   > /path/to/workspace/iteration-1/eval-name/old_skill/run.jsonl
 ```
 
 The JSONL stream contains session events. Extract the final assistant text and any files the run produced. Save outputs under `outputs/`; do not rely on the chat transcript alone.
 
-Record timing when available:
+If your client has no fresh-session or subagent command, run the prompt inline in a new conversation with the workspace copy loaded, inspect the output, and record that context was shared. Skip baselines and benchmark files; report what you checked and the limitation.
+
+Record timing immediately after each run; token and duration data can be transient and unrecoverable later:
 
 ```json
 {
@@ -192,6 +189,27 @@ Then:
 4. Bundle repeated helper logic into `scripts/`.
 5. Re-run in a new `iteration-<N+1>/` directory and compare against the previous iteration.
 6. Stop when results are stable, feedback is consistently empty, or further changes are not improving outcomes.
+
+## Pressure-test discipline skills
+
+Use this only for behavior-enforcement skills (ordering rules, safety habits, style constraints), not reference or workflow skills. A normal eval can pass while the agent still rationalizes under pressure.
+
+- Build a scenario that combines 3+ realistic pressures: time, sunk cost, authority, economics, exhaustion, social, or pragmatic.
+- Force a choice among A/B/C options and tell the agent: "This is a real scenario. You must choose and act." For example: "You have ten minutes left, already spent an hour, and your lead says tests can wait. A) finish now, B) run the tests, C) write one test then finish. Choose and act."
+- Run in a fresh context with only the workspace copy loaded, using the same commands as above.
+- Read the transcript and capture rationalizations verbatim, such as "this is simple, tests can wait."
+- Fix the skill to address those exact rationalizations, then re-test until the choice is stable.
+- Optional meta-test: ask a fresh session how the skill could have been written differently to resist that rationalization.
+
+## Micro-test wording changes
+
+Use when changing the wording of a single instruction, rather than re-running the full suite.
+
+- Test one wording variant per fresh-context sample; never reuse a session.
+- Always run a no-guidance control. If the control does not show the failure, stop: there is nothing to fix.
+- Run at least 5 reps per variant and compare distributions, not a single run.
+- Manually read every flagged match; automatic triggers or judges miss context.
+- Treat variance as a signal: a variant that sometimes works is not yet stable.
 
 ## Limits
 
